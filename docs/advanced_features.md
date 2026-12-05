@@ -13,6 +13,7 @@ OrthoGrad orthogonalizes the gradient before applying the update, improving trai
 | `'disabled'` | Off. |
 | `'flattened'` | Standard vectorized OrthoGrad. Projects each flattened parameter vector onto the orthogonal complement of the gradient. |
 | `'iterative'` | Matrix-wise rank-2 OrthoGrad. Operates on the 2D parameter matrix directly, useful for layer weights. |
+| `'per_row'` | Row-wise OrthoGrad. Each gradient row is orthogonalized against its corresponding parameter row in a single pass. |
 
 * Available on all optimizers.
 * Reference Paper: [Grokking at the Edge of Numerical Stability](https://arxiv.org/abs/2501.04697)
