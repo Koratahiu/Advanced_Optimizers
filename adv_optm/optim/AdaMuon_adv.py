@@ -59,7 +59,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         stochastic_rounding (bool): whether to use stochastic rounding for
             BF16 parameter updates (default: True).
         orthogonal_gradient (str): whether to use OrthoGrad variants. 'disabled': off.
-        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. (default: disabled)
+        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. 'per_row': Row-wise OrthoGrad, each row orthogonalized against its corresponding weight row. (default: disabled)
         nesterov (bool): enables Nesterov momentum (default: True).
         nesterov_coef (float, optional): Nesterov coefficient (default: None).
         use_atan2 (bool): whether to use the atan2 update rule. (default: False)
@@ -156,7 +156,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         # Stochastic Rounding for BF16
         stochastic_rounding: bool = True,
         # OrthoGrad
-        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         # Adam_atan2 (scale invariant)
         use_atan2: bool = False,
         # NorMuon
@@ -196,7 +196,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         adam_fisher_wd: bool = False,
         adam_use_bias_correction: bool = True,
         adam_use_atan2: bool = False,
-        adam_orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        adam_orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         adam_nesterov: bool = False,
         adam_nesterov_coef: float | None = None,
         adam_kourkoutas_beta: bool = False,

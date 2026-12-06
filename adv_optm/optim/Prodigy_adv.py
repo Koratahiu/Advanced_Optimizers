@@ -47,7 +47,7 @@ class Prodigy_adv(torch.optim.Optimizer):
         nesterov (bool): enables Nesterov momentum (default: False).
         nesterov_coef (float, optional): Nesterov coefficient (default: None).
         orthogonal_gradient (str): whether to use OrthoGrad variants. 'disabled': off.
-        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. (default: disabled)
+        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. 'per_row': Row-wise OrthoGrad, each row orthogonalized against its corresponding weight row. (default: disabled)
         nnmf_factor (bool): whether to use the factorization or disable it to use
             the uncompressed optimizer. (default: False)
         state_precision (str): Precision method for states. Options: 'auto'
@@ -134,7 +134,7 @@ class Prodigy_adv(torch.optim.Optimizer):
         # Adam_atan2 (scale invariant)
         use_atan2: bool = False,
         # OrthoGrad
-        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         # Nesterov momentum
         nesterov: bool = False,
         nesterov_coef: float | None = None,
