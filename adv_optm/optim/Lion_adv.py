@@ -9,6 +9,7 @@ from ..util.lion_k import _get_lion_k_update
 from ..util.scaled_optm import scale_update, is_spectral, init_spectral_norm
 from ..util.centered_decay import _init_anchor
 from ..util.signed_util import apply_stochastic_sign_
+from ..util.state_util import init_state_tensor, get_state, set_state, upcast_grad_for_precision
 
 
 class Lion_adv(torch.optim.Optimizer):
@@ -53,6 +54,9 @@ class Lion_adv(torch.optim.Optimizer):
             'float8': Uses torch.float8_e4m3fn for a balance of precision and memory.
             'int8': Uses 8-bit block-wise quantization (block size 128).
             'int4': Uses 4-bit block-wise quantization (block size 32).
+        state_precision (str): Precision method for states. Options: 'auto'
+            (parameter precision), 'fp32', 'factored' (SMMF low-rank FP32), 'bf16_sr'
+            (with stochastic rounding), 'int8_sr'. (default: 'auto')
         nnmf_factor (bool): whether to use the factorization or use the
             uncompressed optimizer. (default: True)
         spectral_normalization (bool): Enable explicit spectral normalization using power iteration. (default: False)
@@ -83,6 +87,8 @@ class Lion_adv(torch.optim.Optimizer):
         centered_wd_mode: str = 'float8',
         # Spectral Normed Optimizer
         spectral_normalization: bool = False,
+        # States precision
+        state_precision: str = "auto", # 'fp32', 'factored', 'bf16_sr', 'int8_sr'.
         # SMMF factorization
         nnmf_factor: bool = False,
         vector_reshape: bool = False,
@@ -95,6 +101,15 @@ class Lion_adv(torch.optim.Optimizer):
             raise ValueError(f"Betas should be in [0.0, 1.0], but got {betas}")
         if not weight_decay >= 0.0:
             raise ValueError(f"Weight decay must be >= 0.0, but got {weight_decay}")
+
+        state_precision = state_precision.lower()
+        valid_precisions = {"auto", "fp32", "factored", "bf16_sr", "int8_sr"}
+        if state_precision not in valid_precisions:
+            raise ValueError(f"state_precision must be one of {valid_precisions}. Got {state_precision}")
+
+        # Legacy backwards compatibility support for `nnmf_factor=True`
+        if nnmf_factor:
+            state_precision = "factored"
 
         defaults = dict(
             lr=lr,
@@ -109,6 +124,7 @@ class Lion_adv(torch.optim.Optimizer):
             stochastic_sign=stochastic_sign,
             spectral_normalization=spectral_normalization,
             nnmf_factor=nnmf_factor,
+            state_precision=state_precision,
             centered_wd= centered_wd,
             centered_wd_mode= centered_wd_mode,
             compiled_optimizer=compiled_optimizer
@@ -168,23 +184,27 @@ class Lion_adv(torch.optim.Optimizer):
         if 'step' not in state:
             state['step'] = 0
 
-            state['factored'] = (
-                group['nnmf_factor'] and
-                not (len(p.shape) == 1 and not group['vector_reshape'])
-            )
+            req_precision = group['state_precision']
+            is_vector = len(p.shape) == 1 and not group['vector_reshape']
 
-            dtype = torch.float32 if state['factored'] else p.dtype
+            state['factored'] = req_precision == 'factored' and not is_vector
+
+            actual_precision = 'auto' if req_precision == 'factored' else req_precision
+            group['actual_state_precision'] = actual_precision
+
+            dtype = torch.float32 if (state['factored'] or req_precision == 'factored') else p.dtype
+            device = p.device
 
             if state['factored']:
                 state['effective_shape'] = _get_effective_shape(p.numel())
                 d1, d2 = state['effective_shape']
-                state['mu_m_nmf'] = torch.zeros(d1, device=p.device, dtype=dtype)
-                state['mv_m_nmf'] = torch.zeros(d2, device=p.device, dtype=dtype)
+                state['mu_m_nmf'] = torch.zeros(d1, device=device, dtype=torch.float32)
+                state['mv_m_nmf'] = torch.zeros(d2, device=device, dtype=torch.float32)
                 packed_d2 = (d2 + 7) // 8
-                state['sign'] = torch.zeros((d1, packed_d2), dtype=torch.uint8, device=p.device)
-                state['shifter'] = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], device=p.device, dtype=torch.uint8)
+                state['sign'] = torch.zeros((d1, packed_d2), dtype=torch.uint8, device=device)
+                state['shifter'] = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], device=device, dtype=torch.uint8)
             else: # Fallback to standard Lion
-                state['exp_avg'] = torch.zeros_like(p, device=p.device, dtype=dtype)
+                init_state_tensor(state, 'exp_avg', p.shape, actual_precision, p.device, dtype)
 
             if group.get('spectral_normalization', False) and is_spectral(p):
                 init_spectral_norm(state, p)
@@ -205,12 +225,18 @@ class Lion_adv(torch.optim.Optimizer):
         lr = group["lr"]
 
         random_int_tensor = None
+        random_int_state_tensor = None
         random_noise_tensor = None
 
         if group.get('compiled_optimizer', False):
             if p.dtype == torch.bfloat16 and self.stochastic_rounding:
                 # Pre-generate random tensor for stochastic rounding if needed.
                 random_int_tensor = param_update._get_random_int_for_sr(p)
+                random_int_state_tensor = random_int_tensor
+            if group['actual_state_precision'] == 'bf16_sr' and random_int_state_tensor is None:
+                random_int_state_tensor = param_update._get_random_int_for_sr(p)
+            elif group['actual_state_precision'] == 'int8_sr':
+                random_int_state_tensor = param_update._get_random_int_for_8bit_sr(p)
             if group.get('stochastic_sign', False):
                 random_noise_tensor = param_update._get_random_noise_for_sso(p)
             lr = torch.as_tensor(lr)
@@ -226,11 +252,10 @@ class Lion_adv(torch.optim.Optimizer):
         else:
             step_param_fn = self._step_parameter
 
-        step_param_fn(p, grad, state, group, lr, random_int_tensor, random_noise_tensor)
+        step_param_fn(p, grad, state, group, lr, random_int_tensor, random_int_state_tensor, random_noise_tensor)
 
-    def _step_parameter(self, p, grad, state, group, lr, random_int_tensor, random_noise_tensor):
-        if grad.dtype != torch.float32 and state['factored']:
-            grad = grad.float()
+    def _step_parameter(self, p, grad, state, group, lr, random_int_tensor, random_int_state_tensor, random_noise_tensor):
+        grad = upcast_grad_for_precision(grad, state, group['state_precision'])
         is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
 
         grad = _orthogonalize_gradient(p, grad, group["orthogonal_gradient"])
@@ -275,13 +300,18 @@ class Lion_adv(torch.optim.Optimizer):
 
         else:
             # Fallback to standard Lion logic
-            exp_avg = state["exp_avg"]
+            actual_precision = group['actual_state_precision']
+
+            exp_avg = get_state(state, 'exp_avg', actual_precision)
 
             # Compute update term
             update = torch.lerp(grad, exp_avg, beta1)
 
             # Standard Lion momentum update
             exp_avg.lerp_(grad, 1 - beta2)
+
+            set_state(state, 'exp_avg', exp_avg, actual_precision, random_int_state_tensor)
+            del random_int_state_tensor
 
             if group.get('stochastic_sign', False):
                 update = apply_stochastic_sign_(update, noise=random_noise_tensor, is_vector=is_vector)

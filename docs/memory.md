@@ -26,8 +26,6 @@ optimizer = AdamW_adv(
 )
 ```
 
-> **Note:** Not supported in Lion_adv (WIP).
-
 ---
 
 ## Factored Second Moment (`factored_2nd`)
