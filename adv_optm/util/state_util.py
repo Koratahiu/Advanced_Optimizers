@@ -185,8 +185,11 @@ def fix_loaded_state_dtype(state: dict, p: torch.Tensor, group: dict) -> None:
     """
     mode = group.get('centered_wd_mode', 'full')
 
-    # Retrieve the active precision mode
-    actual_precision = group['actual_state_precision']
+    # Retrieve the active precision mode (aux-Adam groups only set adam_actual_state_precision)
+    if state.get('is_muon', True):
+        actual_precision = group.get('actual_state_precision', 'auto')
+    else:
+        actual_precision = group.get('adam_actual_state_precision', 'auto')
     is_factored = state.get('factored', False) or actual_precision == 'factored'
 
     # Determine the target dtype for general floating-point states based on state_precision
