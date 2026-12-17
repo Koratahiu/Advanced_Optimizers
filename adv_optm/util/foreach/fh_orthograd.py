@@ -6,7 +6,8 @@ import math
 def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tensor], mode: str) -> torch.Tensor:
     """
     Projects the gradient `grad` to be orthogonal to the parameter `p`.
-    Supports two modes: 'flattened' (vectorized) and 'iterative' (matrix-wise).
+    Supports three modes: 'flattened' (vectorized), 'iterative' (matrix-wise),
+    and 'per_row' (row-wise single pass).
     use torch._foreach ops.
     """
     if mode == 'disabled':
@@ -15,6 +16,82 @@ def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tens
         return foreach_flattened_ortho_project(p, grad)
     elif mode == 'iterative':
         return foreach_iterative_ortho_project(p, grad, iters=3)
+    elif mode == 'per_row':
+        return foreach_per_row_ortho_project(p, grad)
+    else:
+        raise ValueError(
+            f"Unknown orthogonal_gradient mode {mode!r}. "
+            "Expected one of: 'disabled', 'flattened', 'iterative', 'per_row'."
+        )
+
+
+def foreach_per_row_ortho_project(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+) -> list[torch.Tensor]:
+    """
+    Row-wise OrthoGrad (foreach): projects each row of the gradient to be
+    orthogonal to the corresponding row of the parameter matrix in a single
+    pass, preserving the original per-row gradient magnitude.
+    Vector tensors fall back to the flattened foreach version.
+    """
+    vec_params, vec_grads = [], []
+    mat_params, mat_grads = [], []
+    for p, g in zip(params, grads):
+        is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
+        if is_vector:
+            vec_params.append(p)
+            vec_grads.append(g)
+        else:
+            mat_params.append(p)
+            mat_grads.append(g)
+
+    # Vector tensors: use flattened foreach version
+    vec_results = foreach_flattened_ortho_project(vec_params, vec_grads) if vec_params else []
+
+    # Matrix tensors: per-row projection (block sizes/widths differ across
+    # tensors, so this runs as a per-tensor loop)
+    mat_results = [_per_row_ortho_project_single(p, g) for p, g in zip(mat_params, mat_grads)]
+
+    # Reassemble in original order
+    result = []
+    vi = mi = 0
+    for p, g in zip(params, grads):
+        is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
+        if is_vector:
+            result.append(vec_results[vi])
+            vi += 1
+        else:
+            result.append(mat_results[mi])
+            mi += 1
+    return result
+
+
+def _per_row_ortho_project_single(p: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+    """
+    Per-tensor implementation of per_row_ortho_project (mirrors
+    adv_optm.util.OrthoGrad.per_row_ortho_project).
+    """
+    original_shape = grad.shape
+    original_dtype = grad.dtype
+
+    grad_2d = grad.view(grad.shape[0], -1).float()
+    param_2d = p.view(p.shape[0], -1).float()
+
+    # Magnitude Preservation (per row): capture pre-projection norms first
+    norm_lb = 1 / math.sqrt(grad_2d.shape[1])
+    target_norm = grad_2d.norm(p=2, dim=1, keepdim=True).clamp_min_(norm_lb)
+
+    # Per-row projection: g_i = g_i - (p_i * <p_i, g_i> / ||p_i||^2)
+    p_norm_sq = torch.sum(param_2d * param_2d, dim=1, keepdim=True).add_(1e-30)
+    dot_prod = torch.sum(param_2d * grad_2d, dim=1, keepdim=True)
+    proj = dot_prod / p_norm_sq
+    grad_2d.addcmul_(proj, param_2d, value=-1.0)
+
+    g_orth_norm = grad_2d.norm(p=2, dim=1, keepdim=True).clamp_min_(norm_lb)
+    grad_2d.mul_(target_norm / g_orth_norm)
+
+    return grad_2d.view(original_shape).to(original_dtype)
 
 def foreach_iterative_ortho_project(
     params: list[torch.Tensor],

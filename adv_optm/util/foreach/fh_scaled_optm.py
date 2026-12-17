@@ -192,7 +192,6 @@ def apply_foreach_spectral_riemannian_oft(
         g_params = [params[i] for i in indices]
         g_updates = [update[i] for i in indices]
         device, dtype = g_params[0].device, g_params[0].dtype
-        rows, cols = scaled_optm.get_cached_structural_tensors(block_size, device)
         g_n = len(indices)
 
         # Construct skew-symmetric G matrices
@@ -204,9 +203,9 @@ def apply_foreach_spectral_riemannian_oft(
             upd_flat = upd.view(-1, n_el)
             update_flat_list.append(upd_flat)
             batch_size = upd_flat.shape[0]
+            rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, batch_size, device)
             G = torch.zeros(batch_size, block_size, block_size, device=device, dtype=dtype)
-            batch_idx = torch.arange(batch_size, device=device)[:, None]
-            G = G.index_put((batch_idx, rows, cols), upd_flat)
+            G.index_put_((batch_idx, rows, cols), upd_flat)
             G = G - G.transpose(-2, -1)
             G_list.append(G)
 

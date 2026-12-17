@@ -8,6 +8,8 @@ from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_sinkhorn import (
     foreach_apply_sr_sinkhorn,
+    foreach_apply_oft_sinkhorn,
+    foreach_apply_spectral_oft_sinkhorn,
     foreach_get_sinkhorn_wd_scaler,
 )
 from ...util.foreach.fh_signed_util import foreach_get_signsgd_wd_target
@@ -89,6 +91,7 @@ def _foreach_step(
     snr_cond = group.get('snr_cond', False)
     sinkhorn_iterations = group['sinkhorn_iterations']
     orthogonal_sinkhorn = group['orthogonal_sinkhorn']
+    oft_sym = group.get('oft_mode', False)
     geometric_wd = group.get('geometric_wd', False)
     cwd = group.get('centered_wd', 0.0)
 
@@ -168,9 +171,15 @@ def _foreach_step_matrix(
     lr,
 ):
     """Foreach optimization step for 2D+ matrix parameters."""
+    oft_sym = group.get('oft_mode', False)
+
     # Apply Sinkhorn to gradient if normed_momentum
     if normed_mt:
-        grads = foreach_apply_sr_sinkhorn(grads, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
+        # Sinkhorn iterative normalization
+        if not oft_sym:
+            grads = foreach_apply_sr_sinkhorn(grads, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
+        else:
+            grads = foreach_apply_oft_sinkhorn(grads, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
 
     normed_grads = None
     if momentum != 0 and nesterov and normed_mt:
@@ -225,8 +234,17 @@ def _foreach_step_matrix(
         torch._foreach_atan_(update_2d)
 
     # Apply Sinkhorn to update if not normed_momentum
+    spectral_sinkhorn_applied = False
     if not normed_mt:
-        updates = foreach_apply_sr_sinkhorn(updates, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
+        # Sinkhorn iterative normalization
+        if not oft_sym:
+            updates = foreach_apply_sr_sinkhorn(updates, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
+        else:
+            if group.get('spectral_normalization', False):
+                updates = foreach_apply_spectral_oft_sinkhorn(self, params, updates, lr, iters=sinkhorn_iterations, ortho_project=orthogonal_sinkhorn)
+                spectral_sinkhorn_applied = True
+            else:
+                updates = foreach_apply_oft_sinkhorn(updates, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
 
     # Compute geometric_wd scaler if needed
     wd_scalers = None
@@ -234,10 +252,11 @@ def _foreach_step_matrix(
         wd_scalers = foreach_get_sinkhorn_wd_scaler(params, row_denom=vt_row, col_denom=vt_col)
 
     # Scale updates
-    if group.get('spectral_normalization', False):
+    # If spectral normalization was already applied natively in the OFT sinkhorn, skip the scaling block
+    if group.get('spectral_normalization', False) and not spectral_sinkhorn_applied:
         u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, params, lr)
         updates = foreach_scale_update(params, updates, lr, u_state=u_states, v_state=v_states, target_scale=spectral_targets)
-    else:
+    elif not spectral_sinkhorn_applied:
         scaling = lr
         if snr_cond:
             scaling = scaling * A
