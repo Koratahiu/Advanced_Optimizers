@@ -15,6 +15,9 @@ Supported:
       - fp64 accumulates in fp64
   * foreach fusion: pairs that share shape/strides/dtype/device are dotted with a
     single kernel launch via device-side pointer tables (like ``torch._foreach_*``).
+  * heterogeneous shapes: pairs whose lengths/strides differ fuse into one grouped
+    persistent launch per (dtype, device) (device-side size/stride tables + pointer
+    tables; see ``fh_grouped`` and the Triton grouped-GEMM tutorial).
 
 Fallbacks (no error, ``torch.dot`` is used instead):
   * CPU tensors, complex / int / bool dtypes
@@ -33,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from .fh_grouped import _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table
 
 __all__ = ["triton_dot", "triton_foreach_dot"]
@@ -96,6 +100,52 @@ def _dot_fused_kernel(
     tl.store(out_ptr + t, r.to(out_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _dot_grouped_kernel(
+    x_table, y_table, out_table, meta,
+    G,
+    NUM_SM: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ACC: tl.constexpr,
+):
+    """Grouped persistent dot over a list of pairs with *different* lengths/strides.
+
+    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device (tutorial
+    grouped-GEMM pattern). Per-group meta row (int32, 3 values):
+      n, stride_x, stride_y. One tile per group; BLOCK is sized from the max n and
+    per-group masks handle shorter vectors."""
+    tile_idx = tl.program_id(0)
+    last_end = 0
+    for g in range(G):
+        mb = meta + g * 3
+        n = tl.load(mb + 0)
+        stride_x = tl.load(mb + 1)
+        stride_y = tl.load(mb + 2)
+
+        num_tiles = 1
+
+        while tile_idx >= last_end and tile_idx < last_end + num_tiles:
+            x_ptr = tl.load(x_table + g).to(tl.pointer_type(DTYPE))
+            y_ptr = tl.load(y_table + g).to(tl.pointer_type(DTYPE))
+            out_ptr = tl.load(out_table + g).to(tl.pointer_type(DTYPE))
+
+            offs = tl.arange(0, BLOCK)
+            acc = tl.zeros((BLOCK,), dtype=ACC)
+            for off in range(0, n, BLOCK):
+                o = off + offs
+                m = o < n
+                x = tl.load(x_ptr + o * stride_x, mask=m, other=0.0)
+                y = tl.load(y_ptr + o * stride_y, mask=m, other=0.0)
+                # fp32 (or fp64) products/accumulation (see AGENTS.md)
+                acc += x.to(ACC) * y.to(ACC)
+            r = tl.sum(acc, axis=0)
+            tl.store(out_ptr, r.to(out_ptr.dtype.element_ty))
+
+            tile_idx += NUM_SM
+        last_end += num_tiles
+
+
 # helpers
 
 def _dot_ok(x: torch.Tensor, y: torch.Tensor) -> bool:
@@ -126,6 +176,37 @@ def _launch(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
     )
 
 
+def _grouped_dot(
+    x_tensors: list[torch.Tensor],
+    y_tensors: list[torch.Tensor],
+) -> list[torch.Tensor]:
+    """One grouped persistent launch over pairs that may have *different*
+    lengths/strides (same dtype/device). Returns one scalar per pair."""
+    n_pairs = len(x_tensors)
+    device = x_tensors[0].device
+    dtype = x_tensors[0].dtype
+
+    meta_rows = [[x.shape[0], x.stride(0), y.stride(0)]
+                 for x, y in zip(x_tensors, y_tensors)]
+    outs = [torch.empty((), device=device, dtype=dtype)
+            for _ in range(n_pairs)]
+
+    meta = _get_meta_table(meta_rows, device)
+    x_table = _get_x_table([x.data_ptr() for x in x_tensors], device, dtype)
+    y_table = _get_x_table([y.data_ptr() for y in y_tensors], device, dtype)
+    out_table = _get_x_table([o.data_ptr() for o in outs], device, dtype)
+
+    BLOCK = min(1024, triton.next_power_of_2(max(x.shape[0] for x in x_tensors)))
+    num_warps = 8 if BLOCK >= 1024 else 4
+
+    _dot_grouped_kernel[(num_sms(device),)](
+        x_table, y_table, out_table, meta, n_pairs,
+        NUM_SM=num_sms(device), DTYPE=_TL_DTYPE[dtype],
+        BLOCK=BLOCK, ACC=_acc_dtype(dtype), num_warps=num_warps,
+    )
+    return outs
+
+
 # public API
 
 def triton_dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -152,8 +233,11 @@ def triton_foreach_dot(
     ``torch._foreach_dot``-style list API (which does not exist in torch).
 
     Pairs sharing shape/strides/dtype/device are grouped; each group with >1 member is
-    dotted with a single fused kernel launch (device-side pointer tables). Groups of
-    one, and pairs Triton cannot handle, fall back to ``torch.dot``.
+    dotted with a single fused kernel launch (device-side pointer tables). When the
+    valid pairs span multiple distinct lengths/strides, they instead fuse into one
+    grouped persistent launch per (dtype, device) (heterogeneous-shape support; see
+    ``fh_grouped``). Groups of one, and pairs Triton cannot handle, fall back to
+    ``torch.dot``.
     """
     if not x_list:
         return []
@@ -176,6 +260,24 @@ def triton_foreach_dot(
             results[i] = torch.dot(x, y)  # surfaces shape/device errors like torch
             continue
         groups.setdefault(key(i), []).append(i)
+
+    if len(groups) > 1:
+        # ---- heterogeneous shapes: grouped persistent launches ------------------
+        buckets: dict = {}
+        for k, members in groups.items():
+            buckets.setdefault((k[-2], k[-1]), []).extend(members)
+        for (_, _), members in buckets.items():
+            if len(members) == 1:
+                i = members[0]
+                out = torch.empty((), device=x_list[i].device, dtype=x_list[i].dtype)
+                _launch(x_list[i], y_list[i], out)
+                results[i] = out
+                continue
+            outs = _grouped_dot([x_list[i] for i in members],
+                                [y_list[i] for i in members])
+            for j, i in enumerate(members):
+                results[i] = outs[j]
+        return results
 
     for k, members in groups.items():
         i0 = members[0]

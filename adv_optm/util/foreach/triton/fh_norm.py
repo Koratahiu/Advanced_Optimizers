@@ -11,6 +11,9 @@ Supported:
   * ``keepdim=True`` and ``keepdim=False``
   * foreach fusion: tensors in a list that share shape/dtype/strides are reduced with a
     single kernel launch via a device-side pointer table.
+  * heterogeneous shapes: tensors of *different* shapes fuse into one grouped
+    persistent launch per (dtype, device) (device-side size tables + pointer tables;
+    see ``fh_grouped`` and the Triton grouped-GEMM tutorial).
 
 Fallbacks (no error, torch is used instead):
   * CPU tensors, non-contiguous tensors, complex dtypes, tuple ``dim``, other ``ord`` values.
@@ -29,6 +32,8 @@ from collections import OrderedDict
 import torch
 import triton
 import triton.language as tl
+
+from .fh_grouped import _get_meta_table, num_sms
 
 __all__ = ["triton_vector_norm", "triton_foreach_norm"]
 
@@ -164,6 +169,103 @@ def _vec_norm_col_fused_kernel(
              r.to(out_base.dtype.element_ty), mask=mask_i)
 
 
+@triton.jit
+def _vec_norm_row_grouped_kernel(
+    x_table, out_table, meta,
+    G,
+    NUM_SM: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    IS_INF: tl.constexpr,
+):
+    """Grouped persistent row reduction (inner == 1) over tensors of *different*
+    shapes. One fixed grid of NUM_SM CTAs; each CTA walks the group list on device
+    (tutorial grouped-GEMM pattern). Per-group meta row (int32, 2 values):
+    rows, dim_size. One tile per row; BLOCK is sized from the max dim_size."""
+    tile_idx = tl.program_id(0)
+    last_end = 0
+    for g in range(G):
+        mb = meta + g * 2
+        rows = tl.load(mb + 0)
+        dim_size = tl.load(mb + 1)
+
+        num_tiles = rows
+
+        while tile_idx >= last_end and tile_idx < last_end + num_tiles:
+            x_ptr = tl.load(x_table + g).to(tl.pointer_type(DTYPE))
+            out_ptr = tl.load(out_table + g).to(tl.pointer_type(DTYPE))
+
+            row = (tile_idx - last_end).to(tl.int64)
+            base = x_ptr + row * dim_size
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for off in range(0, dim_size, BLOCK):
+                offs = off + tl.arange(0, BLOCK)
+                m = offs < dim_size
+                x = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+                if IS_INF:
+                    acc = tl.maximum(acc, tl.abs(x))
+                else:
+                    acc += x * x
+            if IS_INF:
+                r = tl.max(acc, axis=0)
+            else:
+                r = tl.sqrt(tl.sum(acc, axis=0))
+            tl.store(out_ptr + row, r.to(out_ptr.dtype.element_ty))
+
+            tile_idx += NUM_SM
+        last_end += num_tiles
+
+
+@triton.jit
+def _vec_norm_col_grouped_kernel(
+    x_table, out_table, meta,
+    G,
+    NUM_SM: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    IS_INF: tl.constexpr,
+):
+    """Grouped persistent column reduction (inner > 1) over tensors of *different*
+    shapes. Per-group meta row (int32, 3 values): rows, dim_size, inner_size.
+    Tiles per group: rows * cdiv(inner_size, BLOCK_I); contiguous inputs assumed.
+    BLOCK_I is sized from the max inner_size across groups."""
+    tile_idx = tl.program_id(0)
+    last_end = 0
+    for g in range(G):
+        mb = meta + g * 3
+        rows = tl.load(mb + 0)
+        dim_size = tl.load(mb + 1)
+        inner_size = tl.load(mb + 2)
+
+        num_ib = tl.cdiv(inner_size, BLOCK_I)
+        num_tiles = rows * num_ib
+
+        while tile_idx >= last_end and tile_idx < last_end + num_tiles:
+            x_ptr = tl.load(x_table + g).to(tl.pointer_type(DTYPE))
+            out_ptr = tl.load(out_table + g).to(tl.pointer_type(DTYPE))
+
+            tile = (tile_idx - last_end).to(tl.int64)
+            o = tile // num_ib
+            ib = tile - o * num_ib
+
+            offs_i = ib * BLOCK_I + tl.arange(0, BLOCK_I)
+            mask_i = offs_i < inner_size
+            base = x_ptr + o * dim_size.to(tl.int64) * inner_size + offs_i
+            acc = tl.zeros((BLOCK_I,), dtype=tl.float32)
+            for d in range(0, dim_size):
+                x = tl.load(base + d * inner_size, mask=mask_i, other=0.0).to(tl.float32)
+                if IS_INF:
+                    acc = tl.maximum(acc, tl.abs(x))
+                else:
+                    acc += x * x
+            r = acc if IS_INF else tl.sqrt(acc)
+            tl.store(out_ptr + o * inner_size + offs_i,
+                     r.to(out_ptr.dtype.element_ty), mask=mask_i)
+
+            tile_idx += NUM_SM
+        last_end += num_tiles
+
+
 # ----------------------------------------------------------------------------- helpers
 
 def _normalize_ord(ord_):
@@ -243,6 +345,64 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
     return out
 
 
+def _grouped_norm(
+    tensors: list[torch.Tensor],
+    members: list[int],
+    dim: int,
+    is_inf: bool,
+    keepdim: bool,
+) -> dict[int, torch.Tensor]:
+    """Grouped persistent norm over tensors that may have *different* shapes
+    (same dtype/device, contiguous, non-empty reduction). Two launches at most
+    (row class + col class). Returns {member index: result} with keepdim applied."""
+    device = tensors[members[0]].device
+    dtype = tensors[members[0]].dtype
+    tl_dtype = _TL_DTYPE[dtype]
+
+    resolved: list[tuple[int, int, int, int, int]] = []  # (i, d, dim_size, inner, outer)
+    outs: dict[int, torch.Tensor] = {}
+    for i in members:
+        t = tensors[i]
+        d, dim_size, inner_size = _resolve_dim(t, dim)
+        outer = t.numel() // (dim_size * inner_size)
+        out_shape = list(t.shape)
+        out_shape[d] = 1
+        outs[i] = torch.empty(tuple(out_shape), device=t.device, dtype=t.dtype)
+        resolved.append((i, d, dim_size, inner_size, outer))
+
+    row_members = [r for r in resolved if r[3] == 1]
+    col_members = [r for r in resolved if r[3] > 1]
+
+    if row_members:
+        idx = [r[0] for r in row_members]
+        meta = _get_meta_table([[r[4], r[2]] for r in row_members], device)
+        x_table = _get_x_table([tensors[i].data_ptr() for i in idx], device, dtype)
+        out_table = _get_x_table([outs[i].data_ptr() for i in idx], device, dtype)
+        BLOCK = min(1024, triton.next_power_of_2(max(r[2] for r in row_members)))
+        _vec_norm_row_grouped_kernel[(num_sms(device),)](
+            x_table, out_table, meta, len(idx),
+            NUM_SM=num_sms(device), DTYPE=tl_dtype,
+            BLOCK=BLOCK, IS_INF=is_inf,
+            num_warps=8 if BLOCK >= 1024 else 4,
+        )
+
+    if col_members:
+        idx = [r[0] for r in col_members]
+        meta = _get_meta_table([[r[4], r[2], r[3]] for r in col_members], device)
+        x_table = _get_x_table([tensors[i].data_ptr() for i in idx], device, dtype)
+        out_table = _get_x_table([outs[i].data_ptr() for i in idx], device, dtype)
+        BLOCK_I = min(1024, triton.next_power_of_2(max(r[3] for r in col_members)))
+        _vec_norm_col_grouped_kernel[(num_sms(device),)](
+            x_table, out_table, meta, len(idx),
+            NUM_SM=num_sms(device), DTYPE=tl_dtype,
+            BLOCK_I=BLOCK_I, IS_INF=is_inf,
+            num_warps=8 if BLOCK_I >= 1024 else 4,
+        )
+
+    return {i: (outs[i] if keepdim else outs[i].squeeze(r[1]))
+            for i, r in zip(members, resolved)}
+
+
 # ----------------------------------------------------------------------------- public API
 
 def triton_vector_norm(
@@ -281,8 +441,11 @@ def triton_foreach_norm(
     ``torch._foreach_norm``-style list API with ``dim`` / ``keepdim`` support.
 
     Tensors sharing shape/dtype/device/strides are grouped; each group with >1 member is
-    reduced with a single fused kernel launch (device-side pointer table). Groups of one,
-    and tensors Triton cannot handle, fall back to ``torch.linalg.vector_norm``.
+    reduced with a single fused kernel launch (device-side pointer table). When the
+    valid tensors span multiple distinct shapes, they instead fuse into one grouped
+    persistent launch per (dtype, device) (heterogeneous-shape support; see
+    ``fh_grouped``). Groups of one, and tensors Triton cannot handle, fall back to
+    ``torch.linalg.vector_norm``.
     """
     if not tensors:
         return []
@@ -300,6 +463,43 @@ def triton_foreach_norm(
         groups.setdefault(key(t), []).append(i)
 
     results: list[torch.Tensor] = [None] * len(tensors)
+
+    if len(groups) > 1:
+        # ---- heterogeneous shapes: grouped persistent launches ------------------
+        buckets: dict = {}
+        for k, members in groups.items():
+            _, dtype, device, contiguous, triton_ok = k
+            if not triton_ok:
+                for i in members:
+                    results[i] = torch.linalg.vector_norm(
+                        tensors[i], ord=ord, dim=dim, keepdim=keepdim)
+                continue
+            buckets.setdefault((dtype, device), []).extend(members)
+
+        for (_, _), members in buckets.items():
+            # per-member empty-reduction check (falls back to torch like before)
+            ok_members = []
+            for i in members:
+                _, dim_size, inner_size = _resolve_dim(tensors[i], dim)
+                if dim_size == 0 or inner_size == 0:
+                    results[i] = torch.linalg.vector_norm(
+                        tensors[i], ord=ord, dim=dim, keepdim=keepdim)
+                else:
+                    ok_members.append(i)
+            if not ok_members:
+                continue
+            if len(ok_members) == 1:
+                i = ok_members[0]
+                t = tensors[i]
+                d, dim_size, inner_size = _resolve_dim(t, dim)
+                out_shape = list(t.shape)
+                out_shape[d] = 1
+                r = _launch(t, d, dim_size, inner_size, is_inf, tuple(out_shape))
+                results[i] = r if keepdim else r.squeeze(d)
+                continue
+            for i, r in _grouped_norm(tensors, ok_members, dim, is_inf, keepdim).items():
+                results[i] = r
+        return results
 
     for k, members in groups.items():
         _, dtype, device, contiguous, triton_ok = k
