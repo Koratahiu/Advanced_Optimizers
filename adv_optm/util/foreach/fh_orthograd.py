@@ -1,6 +1,8 @@
 import torch
 import math
 
+from .triton import triton_foreach_norm
+
 # foreach version of adv_optm\util\OrthoGrad.py
 
 def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tensor], mode: str) -> torch.Tensor:
@@ -159,8 +161,8 @@ def _foreach_iterative_ortho_project_matrix(
     del w_sq
     norm_lb_dim = 1 / math.sqrt(m)
     norm_lb_adim = 1 / math.sqrt(n)
-    target_norm_dim = [torch.linalg.vector_norm(g_i, dim=dim, keepdim=True) for g_i in g]
-    target_norm_adim = [torch.linalg.vector_norm(g_i, dim=1 - dim, keepdim=True) for g_i in g]
+    target_norm_dim = triton_foreach_norm(g, dim=dim, keepdim=True)
+    target_norm_adim = triton_foreach_norm(g, dim=1 - dim, keepdim=True)
     torch._foreach_clamp_min_(target_norm_dim, 1e-8)
     torch._foreach_clamp_min_(target_norm_adim, 1e-8)
 
@@ -169,7 +171,8 @@ def _foreach_iterative_ortho_project_matrix(
         dots = [torch.sum(w_i * g_i, dim=dim, keepdim=True) for w_i, g_i in zip(w, g)]
         projs = torch._foreach_div_(dots, p_norm_sq_dim)
         torch._foreach_addcmul_(g, projs, w, value=-1.01)
-        g_norms = [torch.linalg.vector_norm(g_i, dim=dim, keepdim=True).clamp_min_(norm_lb_dim) for g_i in g]
+        g_norms = triton_foreach_norm(g, dim=dim, keepdim=True)
+        torch._foreach_clamp_min_(g_norms, norm_lb_dim)
         torch._foreach_mul_(g, target_norm_dim)
         torch._foreach_div_(g, g_norms)
 
@@ -177,7 +180,8 @@ def _foreach_iterative_ortho_project_matrix(
         dots = [torch.sum(w_i * g_i, dim=1 - dim, keepdim=True) for w_i, g_i in zip(w, g)]
         projs = torch._foreach_div_(dots, p_norm_sq_adim)
         torch._foreach_addcmul_(g, projs, w, value=-1.01)
-        g_norms = [torch.linalg.vector_norm(g_i, dim=1 - dim, keepdim=True).clamp_min_(norm_lb_adim) for g_i in g]
+        g_norms = triton_foreach_norm(g, dim=1 - dim, keepdim=True)
+        torch._foreach_clamp_min_(g_norms, norm_lb_adim)
         torch._foreach_mul_(g, target_norm_adim)
         torch._foreach_div_(g, g_norms)
 

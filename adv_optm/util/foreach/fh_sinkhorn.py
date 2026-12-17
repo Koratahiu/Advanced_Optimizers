@@ -3,8 +3,25 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
+from .triton import triton_foreach_norm, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
+
+
+def _foreach_norm_by_dims(
+    ts: list[Tensor],
+    dims: list[int],
+    keepdim: bool = True,
+    ord=2,
+) -> list[Tensor]:
+    """triton_foreach_norm grouped by per-tensor dim value (dims[j] may differ per tensor)."""
+    results: list[Tensor] = [None] * len(ts)
+    for dval in sorted(set(dims)):
+        idx = [j for j, d in enumerate(dims) if d == dval]
+        sub = triton_foreach_norm([ts[j] for j in idx], dim=dval, keepdim=keepdim, ord=ord)
+        for j, v in zip(idx, sub):
+            results[j] = v
+    return results
 
 
 def foreach_apply_sr_sinkhorn(
@@ -83,10 +100,7 @@ def _foreach_sinkhorn_matrix(
 
     for it in range(iters):
         # First normalization step (per-tensor dim)
-        norm1 = [
-            torch.linalg.vector_norm(g_i, ord=2, dim=dims[j], keepdim=True)
-            for j, g_i in enumerate(g)
-        ]
+        norm1 = _foreach_norm_by_dims(g, dims)
         torch._foreach_clamp_min_(norm1, [norm_lb_dims[j] for j in range(len(g))])
         torch._foreach_mul_(g, [scale_firsts[j] / norm1[j] for j in range(len(g))])
 
@@ -94,10 +108,7 @@ def _foreach_sinkhorn_matrix(
             g = _foreach_ortho_project_matrix(g, w, p_norm_sq_dim, dims, scale_firsts)
 
         # Second normalization step (1 - per-tensor dim)
-        norm2 = [
-            torch.linalg.vector_norm(g_i, ord=2, dim=1 - dims[j], keepdim=True)
-            for j, g_i in enumerate(g)
-        ]
+        norm2 = _foreach_norm_by_dims(g, [1 - d for d in dims])
         torch._foreach_clamp_min_(norm2, [norm_lb_adims[j] for j in range(len(g))])
         torch._foreach_mul_(g, [scale_seconds[j] / norm2[j] for j in range(len(g))])
 
@@ -137,7 +148,7 @@ def _foreach_ortho_project_matrix(
     torch._foreach_addcmul_(grads, projs, params, value=-1.0)
 
     # Magnitude Preservation
-    g_orth_norms = [torch.linalg.vector_norm(g_i, dim=dims[i], keepdim=True) for i, g_i in enumerate(grads)]
+    g_orth_norms = _foreach_norm_by_dims(grads, dims)
     torch._foreach_clamp_min_(g_orth_norms, norm_lbs)
     scales = torch._foreach_div(target_norm, g_orth_norms)
     torch._foreach_mul_(grads, scales)
@@ -157,8 +168,9 @@ def foreach_get_sinkhorn_wd_scaler(
     """
     results = []
 
-    row_norms = [torch.linalg.vector_norm(p.view(p.shape[0], -1), ord=2, dim=1, keepdim=True) for p in params]
-    col_norms = [torch.linalg.vector_norm(p.view(p.shape[0], -1), ord=2, dim=0, keepdim=True) for p in params]
+    p_2d = [p.view(p.shape[0], -1) for p in params]
+    row_norms = triton_foreach_norm(p_2d, ord=2, dim=1, keepdim=True)
+    col_norms = triton_foreach_norm(p_2d, ord=2, dim=0, keepdim=True)
     torch._foreach_clamp_min_(row_norms, 1e-8)
     torch._foreach_clamp_min_(col_norms, 1e-8)
     torch._foreach_sqrt_(row_norms)
@@ -213,8 +225,35 @@ def _apply_oft_sinkhorn_single(
     ortho_project: bool = False,
 ) -> Tensor:
     """
-    Per-tensor implementation of apply_oft_sinkhorn (mirrors
-    adv_optm.util.sinkhorn.apply_oft_sinkhorn).
+    Per-tensor implementation of apply_oft_sinkhorn, using a single fused Triton
+    kernel for the whole Sinkhorn iteration loop when possible (falls back to
+    the torch implementation otherwise). Mirrors adv_optm.util.sinkhorn.apply_oft_sinkhorn.
+    """
+    n_el = update.shape[-1]
+    block_size = int((1 + math.sqrt(1 + 8 * n_el)) / 2)
+    device, dtype = update.device, update.dtype
+    batch_size = update.shape[0]
+
+    if oft_sinkhorn_supported(update, p, ortho_project, block_size, n_el):
+        rows, cols, _ = scaled_optm.get_cached_structural_tensors(block_size, batch_size, device)
+        # Fused kernel: full Sinkhorn loop + global L2 normalization, 2 launches total.
+        oft_sinkhorn_single(
+            update, block_size, iters=iters,
+            rows=rows, cols=cols, p=p, ortho_project=ortho_project,
+        )
+        return update
+
+    return _apply_oft_sinkhorn_single_torch(update, iters, p, ortho_project)
+
+
+def _apply_oft_sinkhorn_single_torch(
+    update: Tensor,
+    iters: int = 5,
+    p: Tensor | None = None,
+    ortho_project: bool = False,
+) -> Tensor:
+    """
+    Pure-torch fallback / reference implementation of apply_oft_sinkhorn.
     """
     n_el = update.shape[-1]
     block_size = int((1 + math.sqrt(1 + 8 * n_el)) / 2)

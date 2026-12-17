@@ -2,6 +2,7 @@ import torch
 import math
 
 from .. import param_update
+from .triton import triton_foreach_norm
 
 def apply_stochastic_sign_(
         update: list[torch.Tensor],
@@ -19,11 +20,13 @@ def apply_stochastic_sign_(
 
     # Iterative L-infinity Sinkhorn algorithm for 2D+ matrices
     # Step 1: Row Max (every row max is 1.0, all values <= 1.0)
-    R_row = [torch.linalg.vector_norm(u, ord=float('inf'), dim=1, keepdim=True).clamp_min_(1e-12) for u in update]
+    R_row = triton_foreach_norm(update, ord=float('inf'), dim=1, keepdim=True)
+    torch._foreach_clamp_min_(R_row, 1e-12)
     torch._foreach_div_(update, R_row)
 
     # Step 2: Col Max (every col max is 1.0 and every row max stays 1.0)
-    R_col = [torch.linalg.vector_norm(u, ord=float('inf'), dim=0, keepdim=True).clamp_min_(1e-12) for u in update]
+    R_col = triton_foreach_norm(update, ord=float('inf'), dim=0, keepdim=True)
+    torch._foreach_clamp_min_(R_col, 1e-12)
     torch._foreach_div_(update, R_col)
 
     if noise is None:
