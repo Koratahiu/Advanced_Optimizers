@@ -1,7 +1,7 @@
 import torch
 import math
 
-from .triton import triton_foreach_norm, triton_foreach_sum, triton_vector_sum
+from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_sum, triton_vector_sum
 
 # foreach version of adv_optm\util\OrthoGrad.py
 
@@ -199,10 +199,16 @@ def foreach_flattened_ortho_project(
     Orthogonally projects gradient(s) onto the tangent space of parameter(s)
     and rescales to preserve the original gradient norm using torch._foreach ops.
     """
+    if not params:
+        return []
     w = params
     g = grads
-    # Compute dot(w_i, g_i)
-    dots = [torch.dot(w_i.reshape(-1), g_i.reshape(-1)) for w_i, g_i in zip(w, g)]
+    # Compute dot(w_i, g_i) -- fused foreach dot (one launch per shape/stride/dtype group;
+    # falls back to torch.dot per pair for shapes/dtypes Triton cannot handle)
+    dots = triton_foreach_dot(
+        [w_i.reshape(-1) for w_i in w],
+        [g_i.reshape(-1) for g_i in g],
+    )
     # Compute ||w||^2 + 1e-30 across all tensors in 1 multi-tensor launch
     w_norms = torch._foreach_norm(w, 2)
     w_norm_sq = torch._foreach_mul(w_norms, w_norms)
