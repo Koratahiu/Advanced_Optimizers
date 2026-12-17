@@ -1,7 +1,7 @@
 import torch
 import math
 
-from .triton import triton_foreach_norm
+from .triton import triton_foreach_norm, triton_foreach_sum, triton_vector_sum
 
 # foreach version of adv_optm\util\OrthoGrad.py
 
@@ -85,8 +85,8 @@ def _per_row_ortho_project_single(p: torch.Tensor, grad: torch.Tensor) -> torch.
     target_norm = grad_2d.norm(p=2, dim=1, keepdim=True).clamp_min_(norm_lb)
 
     # Per-row projection: g_i = g_i - (p_i * <p_i, g_i> / ||p_i||^2)
-    p_norm_sq = torch.sum(param_2d * param_2d, dim=1, keepdim=True).add_(1e-30)
-    dot_prod = torch.sum(param_2d * grad_2d, dim=1, keepdim=True)
+    p_norm_sq = triton_vector_sum(param_2d * param_2d, dim=1, keepdim=True).add_(1e-30)
+    dot_prod = triton_vector_sum(param_2d * grad_2d, dim=1, keepdim=True)
     proj = dot_prod / p_norm_sq
     grad_2d.addcmul_(proj, param_2d, value=-1.0)
 
@@ -156,8 +156,10 @@ def _foreach_iterative_ortho_project_matrix(
 
     # Pre-compute per-tensor norm-squared along each dim
     w_sq = torch._foreach_mul(w, w)
-    p_norm_sq_dim = [torch.sum(p_sq, dim=dim, keepdim=True).add_(1e-30) for p_sq in w_sq]
-    p_norm_sq_adim = [torch.sum(p_sq, dim=1 - dim, keepdim=True).add_(1e-30) for p_sq in w_sq]
+    p_norm_sq_dim = triton_foreach_sum(w_sq, dim=dim, keepdim=True)
+    torch._foreach_add_(p_norm_sq_dim, 1e-30)
+    p_norm_sq_adim = triton_foreach_sum(w_sq, dim=1 - dim, keepdim=True)
+    torch._foreach_add_(p_norm_sq_adim, 1e-30)
     del w_sq
     norm_lb_dim = 1 / math.sqrt(m)
     norm_lb_adim = 1 / math.sqrt(n)
@@ -168,7 +170,7 @@ def _foreach_iterative_ortho_project_matrix(
 
     for _ in range(iters):
         # First dimension (row)
-        dots = [torch.sum(w_i * g_i, dim=dim, keepdim=True) for w_i, g_i in zip(w, g)]
+        dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=dim, keepdim=True)
         projs = torch._foreach_div_(dots, p_norm_sq_dim)
         torch._foreach_addcmul_(g, projs, w, value=-1.01)
         g_norms = triton_foreach_norm(g, dim=dim, keepdim=True)
@@ -177,7 +179,7 @@ def _foreach_iterative_ortho_project_matrix(
         torch._foreach_div_(g, g_norms)
 
         # Second dimension (col)
-        dots = [torch.sum(w_i * g_i, dim=1 - dim, keepdim=True) for w_i, g_i in zip(w, g)]
+        dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=1 - dim, keepdim=True)
         projs = torch._foreach_div_(dots, p_norm_sq_adim)
         torch._foreach_addcmul_(g, projs, w, value=-1.01)
         g_norms = triton_foreach_norm(g, dim=1 - dim, keepdim=True)

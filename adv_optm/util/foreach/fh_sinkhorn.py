@@ -3,7 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_foreach_norm, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -19,6 +19,21 @@ def _foreach_norm_by_dims(
     for dval in sorted(set(dims)):
         idx = [j for j, d in enumerate(dims) if d == dval]
         sub = triton_foreach_norm([ts[j] for j in idx], dim=dval, keepdim=keepdim, ord=ord)
+        for j, v in zip(idx, sub):
+            results[j] = v
+    return results
+
+
+def _foreach_sum_by_dims(
+    ts: list[Tensor],
+    dims: list[int],
+    keepdim: bool = True,
+) -> list[Tensor]:
+    """triton_foreach_sum grouped by per-tensor dim value (dims[j] may differ per tensor)."""
+    results: list[Tensor] = [None] * len(ts)
+    for dval in sorted(set(dims)):
+        idx = [j for j, d in enumerate(dims) if d == dval]
+        sub = triton_foreach_sum([ts[j] for j in idx], dim=dval, keepdim=keepdim)
         for j, v in zip(idx, sub):
             results[j] = v
     return results
@@ -85,14 +100,10 @@ def _foreach_sinkhorn_matrix(
     # Pre-compute per-tensor norm-squared along each dim for ortho projection
     if ortho_project and w[0] is not None:
         w_sq = torch._foreach_mul(w, w)
-        p_norm_sq_dim = [
-            torch.sum(p_sq, dim=dims[j], keepdim=True).add_(1e-30)
-            for j, p_sq in enumerate(w_sq)
-        ]
-        p_norm_sq_adim = [
-            torch.sum(p_sq, dim=1 - dims[j], keepdim=True).add_(1e-30)
-            for j, p_sq in enumerate(w_sq)
-        ]
+        p_norm_sq_dim = _foreach_sum_by_dims(w_sq, dims)
+        torch._foreach_add_(p_norm_sq_dim, 1e-30)
+        p_norm_sq_adim = _foreach_sum_by_dims(w_sq, [1 - d for d in dims])
+        torch._foreach_add_(p_norm_sq_adim, 1e-30)
         del w_sq
     else:
         p_norm_sq_dim = None
@@ -143,7 +154,7 @@ def _foreach_ortho_project_matrix(
 
     # Project: g_orth = g - (p * <p, g> / ||p||^2)
     p_dot_g = torch._foreach_mul(params, grads)
-    dots = [torch.sum(x_i, dim=dims[i], keepdim=True) for i, x_i in enumerate(p_dot_g)]
+    dots = _foreach_sum_by_dims(p_dot_g, dims)
     projs = torch._foreach_div_(dots, p_norm_sq)
     torch._foreach_addcmul_(grads, projs, params, value=-1.0)
 
@@ -403,7 +414,7 @@ def _apply_spectral_oft_sinkhorn_single(
     state['spectral_u'].copy_(next_u.squeeze(-1))
 
     # Estimate sigma (The spectral norm) for each block
-    sigma = torch.sum(next_u * u_raw, dim=1, keepdim=True)
+    sigma = triton_vector_sum(next_u * u_raw, dim=1, keepdim=True)
 
     # Squeeze out the last dimension so shape becomes (batch_size, 1)
     sigma = sigma.squeeze(-1)

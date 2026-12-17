@@ -4,7 +4,7 @@ from torch import Tensor
 import math
 
 from .. import scaled_optm
-from .triton import triton_foreach_norm
+from .triton import triton_foreach_norm, triton_foreach_sum
 
 def foreach_scale_update(
     params: list[Tensor] | tuple[Tensor, ...],
@@ -262,7 +262,7 @@ def apply_foreach_spectral_riemannian_oft(
 
         # Compute sigma (spectral norm) for each block BEFORE squeezing
         # sigma = sum(next_u * u_raw_pre, dim=1) -> shape (batch_size, 1)
-        sigma_list = [torch.sum(u * ur, dim=1) for u, ur in zip(u_3d, u_raws_for_sigma)]
+        sigma_list = triton_foreach_sum(torch._foreach_mul(u_3d, u_raws_for_sigma), dim=1)
 
         # Squeeze back to 2D and write to global state lists
         for idx, i in enumerate(indices):
