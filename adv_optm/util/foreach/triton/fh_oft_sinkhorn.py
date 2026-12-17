@@ -17,16 +17,6 @@ which costs ~5 launches per iteration per tensor, with a single launch.
 Everything is kept in fp32 registers (torch's reductions also accumulate in
 fp32 for half dtypes, but the torch path rounds intermediates back to the
 storage dtype each iteration; this kernel is strictly more precise there).
-
-NOTE (degenerate regime, pre-existing in the torch path too): when
-``block_size == 2`` (n_el == 1) with ``ortho_project=True``, the post-Sinkhorn
-G is always parallel to Q, so the Frobenius projection annihilates it and the
-magnitude-restoration step divides by ||G|| ~ 0. The output is then pure
-amplified floating-point noise (~1e16 amplification, ill-conditioned even in
-float64) and differs between any two implementations, including between runs
-of the original torch path with different reduction orders. All well-conditioned
-cases (block_size >= 3, or ortho_project=False) match the torch path exactly
-within tolerance.
 """
 
 from __future__ import annotations
