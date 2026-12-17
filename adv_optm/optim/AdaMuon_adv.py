@@ -44,6 +44,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         cautious_wd (bool): Enables Cautious Weight Decay. If True, weight decay is
             applied only to parameter coordinates where the sign of the parameter
             and the sign of the optimizer update align (default: False).
+        scaled_wd (bool): Enables scale-invariant, dimension-scaled weight decay. If True, weight decay is scaled by the relative learning rate and parameter dimension. (default: False).
         eps (float): term added to the denominator for adaptive scaling to improve
             numerical stability (default: 1e-8).
         rms_rescaling (bool): Use Root-Mean-Square for the final update
@@ -58,7 +59,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         stochastic_rounding (bool): whether to use stochastic rounding for
             BF16 parameter updates (default: True).
         orthogonal_gradient (str): whether to use OrthoGrad variants. 'disabled': off.
-        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. (default: disabled)
+        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. 'per_row': Row-wise OrthoGrad, each row orthogonalized against its corresponding weight row. (default: disabled)
         nesterov (bool): enables Nesterov momentum (default: True).
         nesterov_coef (float, optional): Nesterov coefficient (default: None).
         use_atan2 (bool): whether to use the atan2 update rule. (default: False)
@@ -142,6 +143,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         # Decoupled/cautious weight decay
         weight_decay: float = 0,
         cautious_wd: bool = False,
+        scaled_wd: bool = False,
         # Nesterov momentum
         nesterov: bool = True,
         nesterov_coef: float | None = None,
@@ -154,7 +156,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         # Stochastic Rounding for BF16
         stochastic_rounding: bool = True,
         # OrthoGrad
-        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         # Adam_atan2 (scale invariant)
         use_atan2: bool = False,
         # NorMuon
@@ -194,7 +196,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         adam_fisher_wd: bool = False,
         adam_use_bias_correction: bool = True,
         adam_use_atan2: bool = False,
-        adam_orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        adam_orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         adam_nesterov: bool = False,
         adam_nesterov_coef: float | None = None,
         adam_kourkoutas_beta: bool = False,
@@ -232,7 +234,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
 
         defaults = {
             "lr": lr, "betas": betas, "weight_decay": weight_decay, "cautious_wd": cautious_wd,
-            "eps": eps, "rms_rescaling": rms_rescaling, "ns_steps": ns_steps,
+            "eps": eps, "rms_rescaling": rms_rescaling, "ns_steps": ns_steps, "scaled_wd": scaled_wd,
             "ns_eps": ns_eps, "ns_coeffs": ns_coeffs, "nnmf_factor": nnmf_factor,
             "vector_reshape": vector_reshape,
             "nesterov":nesterov, "nesterov_coef": nesterov_coef, "use_atan2":use_atan2,
@@ -452,6 +454,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
             random_int_state_tensor = None
             if is_compiled:
                 step_size = torch.as_tensor(step_size)
+                sqrt_bias_correction2 = torch.as_tensor(sqrt_bias_correction2)
                 # Cache compiled function per-shape
                 cache_key = (p.shape, state.get('factored', False))
                 if cache_key not in self._compiled_adam_step_fns:
@@ -473,6 +476,10 @@ class AdaMuon_adv(torch.optim.Optimizer):
                 adam_step_param = Muon_AuxAdam._adam_step_parameter
 
             adam_step_param(self, p, grad, state, group, beta1_adam, beta2_adam, sqrt_bias_correction2, step_size, random_int_tensor, random_int_state_tensor)
+
+            if hasattr(self, 'kourkoutas_helper') and self.kourkoutas_helper:
+                # Accumulate current grad's norm for the *next* step
+                self.kourkoutas_helper.accumulate_gradient_sq_norm(p, grad)
 
             state['step'] += 1
 
@@ -535,6 +542,8 @@ class AdaMuon_adv(torch.optim.Optimizer):
 
         grad = _orthogonalize_gradient(p, grad, group.get("orthogonal_gradient"))
 
+        original_shape = p.shape
+
         if state['factored']: # Factored Muon
             d1, d2 = state['effective_shape']
             grad_reshaped = grad.view(d1, d2)
@@ -594,7 +603,6 @@ class AdaMuon_adv(torch.optim.Optimizer):
             update = update.reshape(p.shape)
 
         else: # Standard AdaMuon logic for non-factored tensors
-            original_shape = p.shape
             actual_precision = group['actual_state_precision']
             factored_2nd = state.get('factored_2nd', False)
 

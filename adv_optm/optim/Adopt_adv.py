@@ -43,6 +43,7 @@ class Adopt_adv(torch.optim.Optimizer):
         cautious_wd (bool): Enables Cautious Weight Decay. If True, weight decay is
             applied only to parameter coordinates where the sign of the parameter
             and the sign of the optimizer update align (default: False).
+        scaled_wd (bool): Enables scale-invariant, dimension-scaled weight decay. If True, weight decay is scaled by the relative learning rate and parameter dimension. (default: False).
         clip_lambda (Callable, optional): A function that takes the current step
             and returns a value to clip the normalized gradient. Only used when
             `use_atan2` is False. (default: `lambda step: step**0.25`)
@@ -111,6 +112,7 @@ class Adopt_adv(torch.optim.Optimizer):
         weight_decay: float = 0.0,
         fisher_wd: bool = False,
         cautious_wd: bool = False,
+        scaled_wd: bool = False,
         # ADOPT clipping
         clip_lambda: Optional[Callable[[int], float]] = lambda step: step**0.25,
         # Adam_atan2 (scale invariant)
@@ -118,7 +120,7 @@ class Adopt_adv(torch.optim.Optimizer):
         # Stochastic Rounding for BF16
         stochastic_rounding: bool = True,
         # OrthoGrad
-        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         # Nesterov momentum
         nesterov: bool = False,
         nesterov_coef: float | None = None,
@@ -190,7 +192,7 @@ class Adopt_adv(torch.optim.Optimizer):
             state_precision = "factored"
 
         defaults = {
-            "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay,
+            "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay, "scaled_wd": scaled_wd,
             "fisher_wd": fisher_wd, "cautious_wd": cautious_wd, "orthogonal_gradient": orthogonal_gradient,
             "nesterov": nesterov, "nesterov_coef": nesterov_coef,
             "kourkoutas_beta": kourkoutas_beta, "beta2_min": beta2_min, "ema_alpha": ema_alpha,
@@ -370,9 +372,11 @@ class Adopt_adv(torch.optim.Optimizer):
 
         random_int_tensor = None
         random_int_state_tensor = None
+        clip_val = self.clip_lambda(state['step']) if self.clip_lambda is not None else None
 
         if group.get('compiled_optimizer', False):
             lr = torch.as_tensor(group['lr'])
+            clip_val = torch.as_tensor(clip_val) if clip_val is not None else None
             if p.dtype == torch.bfloat16 and self.stochastic_rounding:
                 # Pre-generate random tensor for stochastic rounding if needed.
                 random_int_tensor = param_update._get_random_int_for_sr(p)
@@ -394,11 +398,15 @@ class Adopt_adv(torch.optim.Optimizer):
             lr = group['lr']
             step_param_fn = self._step_parameter
 
-        step_param_fn(p, grad, state, group, lr, beta1, beta2, random_int_tensor, random_int_state_tensor)
+        step_param_fn(p, grad, state, group, lr, beta1, beta2, clip_val, random_int_tensor, random_int_state_tensor)
+
+        if group.get('kourkoutas_beta', False):
+            # Accumulate current grad's norm for the *next* step
+            self.kourkoutas_helper.accumulate_gradient_sq_norm(p, grad)
 
         state['step'] += 1
 
-    def _step_parameter(self, p, grad, state, group, lr, beta1, beta2, random_int_tensor, random_int_state_tensor):
+    def _step_parameter(self, p, grad, state, group, lr, beta1, beta2, clip_val, random_int_tensor, random_int_state_tensor):
         grad = upcast_grad_for_precision(grad, state, group['state_precision'])
 
         grad = _orthogonalize_gradient(p, grad, group["orthogonal_gradient"])
@@ -406,10 +414,6 @@ class Adopt_adv(torch.optim.Optimizer):
         nesterov = group.get('nesterov', False)
         nesterov_coef = group.get('nesterov_coef', None)
         use_mt = group['betas'][0] > 0
-
-        if group.get('kourkoutas_beta', False):
-            # Accumulate current grad's norm for the *next* step
-            self.kourkoutas_helper.accumulate_gradient_sq_norm(p, grad)
 
         adaptive_eps = scale_eps(group['eps'], p)
 
@@ -440,7 +444,6 @@ class Adopt_adv(torch.optim.Optimizer):
             else:
                 normalized_grad = torch.div(grad_reshaped, denom.add_(adaptive_eps), out=denom)
                 if self.clip_lambda is not None:
-                    clip_val = self.clip_lambda(state['step'])
                     normalized_grad.clamp_(-clip_val, clip_val)
 
             # ADOPT Step B: Update momentum m_t using normalized gradient
@@ -457,7 +460,7 @@ class Adopt_adv(torch.optim.Optimizer):
 
                 if nesterov:
                     nv_coef = beta1 if nesterov_coef is None else nesterov_coef
-                    update_mt = update_mt.lerp_(grad_reshaped, 1-nv_coef)
+                    update_mt = update_mt.lerp_(normalized_grad, 1-nv_coef)
 
             if use_mt:
                 update = update_mt
@@ -487,7 +490,6 @@ class Adopt_adv(torch.optim.Optimizer):
             else:
                 normalized_grad = torch.div(grad, denom.add_(adaptive_eps), out=denom)
                 if self.clip_lambda is not None:
-                    clip_val = self.clip_lambda(state['step'])
                     normalized_grad.clamp_(-clip_val, clip_val)
 
             # ADOPT Step B: Update momentum m_t
@@ -499,7 +501,7 @@ class Adopt_adv(torch.optim.Optimizer):
 
                 if nesterov:
                     nv_coef = beta1 if nesterov_coef is None else nesterov_coef
-                    update_mt = update_mt.lerp_(grad, 1-nv_coef)
+                    update_mt = update_mt.lerp_(normalized_grad, 1-nv_coef)
 
                 set_state(state, 'exp_avg', mt, actual_precision, random_int_state_tensor)
 

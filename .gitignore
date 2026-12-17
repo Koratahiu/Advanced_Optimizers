@@ -1,2 +1,5 @@
 __pycache__
 tests
+dist/
+build/
+*.egg-info/

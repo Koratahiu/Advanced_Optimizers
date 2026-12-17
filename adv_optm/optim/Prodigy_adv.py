@@ -38,6 +38,7 @@ class Prodigy_adv(torch.optim.Optimizer):
         cautious_wd (bool): Enables Cautious Weight Decay. If True, weight decay is
             applied only to parameter coordinates where the sign of the parameter
             and the sign of the optimizer update align (default: False).
+        scaled_wd (bool): Enables scale-invariant, dimension-scaled weight decay. If True, weight decay is scaled by the relative learning rate and parameter dimension. (default: False).
         vector_reshape (bool): whether to reshape 1D vectors into 2D
             matrices to apply low-rank compression (default: True).
         stochastic_rounding (bool): whether to use stochastic
@@ -46,7 +47,7 @@ class Prodigy_adv(torch.optim.Optimizer):
         nesterov (bool): enables Nesterov momentum (default: False).
         nesterov_coef (float, optional): Nesterov coefficient (default: None).
         orthogonal_gradient (str): whether to use OrthoGrad variants. 'disabled': off.
-        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. (default: disabled)
+        'flattened': Standard vectorized OrthoGrad. 'iterative': Matrix-wise rank-2 OrthoGrad. 'per_row': Row-wise OrthoGrad, each row orthogonalized against its corresponding weight row. (default: disabled)
         nnmf_factor (bool): whether to use the factorization or disable it to use
             the uncompressed optimizer. (default: False)
         state_precision (str): Precision method for states. Options: 'auto'
@@ -127,12 +128,13 @@ class Prodigy_adv(torch.optim.Optimizer):
         weight_decay: float = 0.0,
         fisher_wd: bool = False,
         cautious_wd: bool = False,
+        scaled_wd: bool = False,
         # Stochastic Rounding for BF16
         stochastic_rounding: bool = True,
         # Adam_atan2 (scale invariant)
         use_atan2: bool = False,
         # OrthoGrad
-        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative'
+        orthogonal_gradient: str = 'disabled', # 'flattened', 'iterative', 'per_row'
         # Nesterov momentum
         nesterov: bool = False,
         nesterov_coef: float | None = None,
@@ -173,7 +175,7 @@ class Prodigy_adv(torch.optim.Optimizer):
             raise ValueError(f"Learning-rate should be >= 0.0. Got {lr}")
         if not (0.0 <= betas[0] < 1.0 and 0.0 <= betas[1] < 1.0):
             raise ValueError(f"Betas should be in [0.0, 1.0). Got {betas}")
-        if not (eps >= 0.0):
+        if eps is not None and not (eps >= 0.0):
             raise ValueError(f"Epsilon should be >= 0.0. Got {eps}")
         if not (weight_decay >= 0.0):
             raise ValueError(f"Weight-decay should be >= 0.0. Got {weight_decay}")
@@ -193,7 +195,7 @@ class Prodigy_adv(torch.optim.Optimizer):
 
         defaults = {
             "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay,
-            "fisher_wd": fisher_wd, "cautious_wd": cautious_wd,
+            "fisher_wd": fisher_wd, "cautious_wd": cautious_wd, "scaled_wd": scaled_wd,
             "use_atan2": use_atan2,
             "orthogonal_gradient": orthogonal_gradient,
             "compiled_optimizer": compiled_optimizer,
@@ -213,6 +215,7 @@ class Prodigy_adv(torch.optim.Optimizer):
         self.kourkoutas_beta = kourkoutas_beta
         self.layer_key_fn = layer_key_fn
 
+        self._init_lr = lr if lr > 0 else 1
         super().__init__(params, defaults)
 
         # Use the device of the first parameter to avoid hardcoding '.cuda()'
@@ -392,6 +395,10 @@ class Prodigy_adv(torch.optim.Optimizer):
 
         step_param_fn(p, grad, state, group, beta2, d, dlr, random_int_tensor, random_int_state_tensor)
 
+        if group.get('kourkoutas_beta', False):
+            # Accumulate current grad's norm for the *next* step
+            self.kourkoutas_helper.accumulate_gradient_sq_norm(p, grad)
+
         state['step'] += 1
 
     def _step_parameter(self, p, grad, state, group, beta2, d, dlr, random_int_tensor, random_int_state_tensor):
@@ -402,10 +409,6 @@ class Prodigy_adv(torch.optim.Optimizer):
         nesterov = group.get('nesterov', False)
         nesterov_coef = group.get('nesterov_coef', None)
         use_mt = group['betas'][0] > 0
-
-        if group.get('kourkoutas_beta', False):
-            # Accumulate current grad's norm for the *next* step
-            self.kourkoutas_helper.accumulate_gradient_sq_norm(p, grad)
 
         adaptive_eps = scale_eps(group['eps'], p)
 
@@ -428,7 +431,7 @@ class Prodigy_adv(torch.optim.Optimizer):
 
                 if nesterov:
                     nv_coef = self.beta1 if nesterov_coef is None else nesterov_coef
-                    update_mt = update_mt.lerp_(grad_reshaped, 1-nv_coef)
+                    update_mt = update_mt.lerp_(grad_reshaped * d, 1-nv_coef)
 
             vt = _reconstruct_state((state['mu_v_nmf'], state['mv_v_nmf']), signed=False, shifter=state['shifter'])
 
@@ -472,7 +475,7 @@ class Prodigy_adv(torch.optim.Optimizer):
 
                 if nesterov:
                     nv_coef = self.beta1 if nesterov_coef is None else nesterov_coef
-                    update_mt = update_mt.lerp_(grad, 1-nv_coef)
+                    update_mt = update_mt.lerp_(grad * d, 1-nv_coef)
 
                 set_state(state, 'exp_avg', exp_avg, actual_precision, random_int_state_tensor)
 
