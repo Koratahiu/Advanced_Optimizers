@@ -3,7 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -197,10 +197,7 @@ def foreach_get_sinkhorn_wd_scaler(
     wd_scaler = torch._foreach_mul(row_norms, col_norms)
 
     # Normalize the scaler so its mean is 1.0
-    # TODO, workaround for torch._foreach_mean
-    numels = [ws.numel() for ws in wd_scaler]
-    sums = torch._foreach_norm(wd_scaler, ord=1)
-    means = torch._foreach_div(sums, numels)
+    means = triton_foreach_mean(wd_scaler)
     torch._foreach_clamp_min_(means, 1e-8)
     torch._foreach_div_(wd_scaler, means)
 

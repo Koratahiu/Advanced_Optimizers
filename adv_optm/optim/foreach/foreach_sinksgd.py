@@ -13,7 +13,7 @@ from ...util.foreach.fh_sinkhorn import (
     foreach_get_sinkhorn_wd_scaler,
 )
 from ...util.foreach.fh_signed_util import foreach_get_signsgd_wd_target
-from ...util.foreach.triton import triton_foreach_atan2_
+from ...util.foreach.triton import triton_foreach_atan2_, triton_vector_mean
 
 
 A = 4 / math.pi
@@ -195,8 +195,8 @@ def _foreach_step_matrix(
         buf_sq = torch._foreach_mul(momentum_buffers, momentum_buffers)
         for i, b_sq in enumerate(buf_sq):
             b_sq_2d = b_sq.view(b_sq.shape[0], -1)
-            vt_row.append(torch.mean(b_sq_2d, dim=1))
-            vt_col.append(torch.mean(b_sq_2d, dim=0))
+            vt_row.append(triton_vector_mean(b_sq_2d, dim=1))
+            vt_col.append(triton_vector_mean(b_sq_2d, dim=0))
         del buf_sq
 
         for v_list in (vt_row, vt_col):
