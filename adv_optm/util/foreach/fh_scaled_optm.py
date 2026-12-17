@@ -4,7 +4,7 @@ from torch import Tensor
 import math
 
 from .. import scaled_optm
-from .triton import triton_foreach_bmm, triton_foreach_norm, triton_foreach_sum
+from .triton import triton_foreach_bmm, triton_foreach_mv, triton_foreach_norm, triton_foreach_sum
 
 def foreach_scale_update(
     params: list[Tensor] | tuple[Tensor, ...],
@@ -100,10 +100,12 @@ def foreach_spectral_normalization(
     d_ins = [u.numel() // d_out for u, d_out in zip(update, d_outs)]
 
     # Power Iteration: Update v (Right Singular Vector)
-    v_raws = [
-        torch.mv(update[i].view(d_outs[i], d_ins[i]).mT, u_state[i])
-        for i in range(n)
-    ]
+    # Fused foreach matrix-vector products (no torch._foreach_mv exists; a torch.mv
+    # list comprehension would launch one gemv kernel per layer).
+    v_raws = triton_foreach_mv(
+        [update[i].view(d_outs[i], d_ins[i]).mT for i in range(n)],
+        u_state,
+    )
     v_norms = torch._foreach_norm(v_raws)
 
     # Stability mask: mask = (sign(norm - 1e-6) + 1) / 2  (1.0 if >= 1e-6 else 0.0)
@@ -121,11 +123,10 @@ def foreach_spectral_normalization(
     torch._foreach_mul_(v_raws, mask_v)
     torch._foreach_add_(v_state, v_raws)
 
-    # Power Iteration: Update u (Left Singular Vector)
-    u_raws = [
-        torch.mv(update[i].view(d_outs[i], d_ins[i]), v_state[i])
-        for i in range(n)
-    ]
+    u_raws = triton_foreach_mv(
+        [update[i].view(d_outs[i], d_ins[i]) for i in range(n)],
+        v_state,
+    )
     # u_norms is mathematically sigma = ||u_raw||_2 = u^T u_raw
     sigmas = torch._foreach_norm(u_raws)
 
