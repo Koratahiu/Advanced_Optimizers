@@ -4,7 +4,7 @@ from torch import Tensor
 import math
 
 from .. import scaled_optm
-from .triton import triton_foreach_norm, triton_foreach_sum
+from .triton import triton_foreach_bmm, triton_foreach_norm, triton_foreach_sum
 
 def foreach_scale_update(
     params: list[Tensor] | tuple[Tensor, ...],
@@ -219,7 +219,7 @@ def apply_foreach_spectral_riemannian_oft(
         v_3d = [v.unsqueeze(-1) for v in g_v_state]
 
         # Power Iteration - Update v (Right Singular Vector)
-        v_raws = [torch.bmm(G.mT, u) for G, u in zip(G_list, u_3d)]
+        v_raws = triton_foreach_bmm(G_list, u_3d)
         v_norms = triton_foreach_norm(v_raws, dim=1, keepdim=True)
 
         # Stability mask: mask = (sign(norm - 1e-6) + 1) / 2
@@ -240,7 +240,7 @@ def apply_foreach_spectral_riemannian_oft(
             v_state[i] = v_3d[idx].squeeze(-1)
 
         # Power Iteration - Update u (Left Singular Vector)
-        u_raws_pre = [torch.bmm(G, v) for G, v in zip(G_list, v_3d)]
+        u_raws_pre = triton_foreach_bmm(G_list, v_3d)
         sigmas = triton_foreach_norm(u_raws_pre, dim=1, keepdim=True)
 
         # Stability mask for u

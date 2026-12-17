@@ -3,7 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_foreach_atan2_, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -400,12 +400,12 @@ def _apply_spectral_oft_sinkhorn_single(
     v_state = state['spectral_v'].unsqueeze(-1).to(dtype)
     # Power Iteration step to estimate the largest singular value (sigma)
     # Update v (Right Singular Vector)
-    v_raw = torch.bmm(G.mT, u_state)
+    v_raw = triton_bmm(G.mT, u_state)
     v_norm = torch.linalg.vector_norm(v_raw, dim=1, keepdim=True)
     candidate_v = v_raw / v_norm.clamp_min(1e-8)
     next_v = torch.where(v_norm >= 1e-6, candidate_v, v_state)
     # Update u (Left Singular Vector)
-    u_raw = torch.bmm(G, next_v)
+    u_raw = triton_bmm(G, next_v)
     u_norm = torch.linalg.vector_norm(u_raw, dim=1, keepdim=True)
     candidate_u = u_raw / u_norm.clamp_min(1e-8)
     next_u = torch.where(u_norm >= 1e-6, candidate_u, u_state)
