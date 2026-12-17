@@ -3,7 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, triton_vector_sum
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -214,43 +214,117 @@ def foreach_apply_oft_sinkhorn(
     """
     Foreach version of apply_oft_sinkhorn: applies OFT-specific skew-symmetric
     Sinkhorn normalization to a list of OFT block updates of shape
-    [batch_size, C(b, 2)]. Block sizes can differ across tensors, so this runs
-    as a per-tensor loop using the cached skew-symmetric structural tensors.
-    Updates are normalized in-place.
+    [batch_size, C(b, 2)].
+
+    Tensors are grouped by block size (n_el = C(block_size, 2) determines it,
+    so block sizes may differ across tensors) and by device; each group runs
+    the skew-symmetric Sinkhorn loop with ``torch._foreach_*`` ops and Triton
+    foreach kernels (``triton_foreach_norm`` / ``triton_foreach_sum``), so the
+    per-iteration work is a constant number of launches regardless of the
+    number of tensors. Updates are normalized in-place.
     """
-    results = []
+    results: list[Tensor | None] = [None] * len(updates)
+    if not updates:
+        return results
+
+    # Group by (block size, device): n_el = C(bs, 2) <=> bs = (1 + sqrt(1 + 8*n_el)) / 2.
+    # torch._foreach ops require a single device per list; dtype/shape differences
+    # within a group are handled by the foreach/triton kernels' internal grouping.
+    groups: dict[tuple[int, torch.device], list[int]] = {}
     for i, u in enumerate(updates):
-        p = params[i] if params is not None else None
-        results.append(_apply_oft_sinkhorn_single(u, iters, p, ortho_project))
+        n_el = u.shape[-1]
+        bs = int((1 + math.sqrt(1 + 8 * n_el)) / 2)
+        groups.setdefault((bs, u.device), []).append(i)
+
+    for (bs, _device), idx in groups.items():
+        sub_u = [updates[i] for i in idx]
+        sub_p = [params[i] for i in idx] if params is not None else None
+
+        n_with_p = 0 if sub_p is None else sum(p is not None for p in sub_p)
+        has_ortho = ortho_project and n_with_p == len(sub_u)
+        if ortho_project and 0 < n_with_p < len(sub_u):
+            # Mixed ortho eligibility within a group: per-tensor torch fallback.
+            for j, i in enumerate(idx):
+                results[i] = _apply_oft_sinkhorn_single_torch(sub_u[j], iters, sub_p[j], ortho_project)
+            continue
+
+        group_results = _foreach_oft_sinkhorn_group(sub_u, sub_p, bs, iters, has_ortho)
+        for i, r in zip(idx, group_results):
+            results[i] = r
     return results
 
 
-def _apply_oft_sinkhorn_single(
-    update: Tensor,
-    iters: int = 5,
-    p: Tensor | None = None,
-    ortho_project: bool = False,
-) -> Tensor:
+def _foreach_oft_sinkhorn_group(
+    updates: list[Tensor],
+    params: list[Tensor] | None,
+    block_size: int,
+    iters: int,
+    has_ortho: bool,
+) -> list[Tensor]:
     """
-    Per-tensor implementation of apply_oft_sinkhorn, using a single fused Triton
-    kernel for the whole Sinkhorn iteration loop when possible (falls back to
-    the torch implementation otherwise). Mirrors adv_optm.util.sinkhorn.apply_oft_sinkhorn.
+    Skew-symmetric OFT Sinkhorn for a list of updates sharing one block size and
+    device, using ``torch._foreach_*`` ops and Triton foreach kernels. Mirrors
+    adv_optm.util.sinkhorn.apply_oft_sinkhorn for each tensor; updates in-place.
     """
-    n_el = update.shape[-1]
-    block_size = int((1 + math.sqrt(1 + 8 * n_el)) / 2)
-    device, dtype = update.device, update.dtype
-    batch_size = update.shape[0]
+    # Build the skew-symmetric gradient blocks G: (batch, bs, bs) per tensor
+    Gs: list[Tensor] = []
+    for u in updates:
+        rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
+        G = torch.zeros(u.shape[0], block_size, block_size, device=u.device, dtype=u.dtype)
+        G.index_put_((batch_idx, rows, cols), u)
+        Gs.append(G - G.mT)
 
-    if oft_sinkhorn_supported(update, p, ortho_project, block_size, n_el):
-        rows, cols, _ = scaled_optm.get_cached_structural_tensors(block_size, batch_size, device)
-        # Fused kernel: full Sinkhorn loop + global L2 normalization, 2 launches total.
-        oft_sinkhorn_single(
-            update, block_size, iters=iters,
-            rows=rows, cols=cols, p=p, ortho_project=ortho_project,
-        )
-        return update
+    # Skew-symmetric parameter blocks Q and per-block squared Frobenius norms
+    Qs: list[Tensor] | None = None
+    q_norm_sq: list[Tensor] | None = None  # (batch, 1) per tensor
+    if has_ortho:
+        Qs = []
+        for i, p in enumerate(params):
+            rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, p.shape[0], p.device)
+            Q = torch.zeros_like(Gs[i])
+            Q.index_put_((batch_idx, rows, cols), p.view(p.shape[0], -1))
+            Qs.append(Q - Q.mT)
+        qq = torch._foreach_mul(Qs, Qs)
+        q_norm_sq = triton_foreach_sum([t.view(t.shape[0], -1) for t in qq], dim=1, keepdim=True)
+        torch._foreach_add_(q_norm_sq, 1e-30)
+        del qq
 
-    return _apply_oft_sinkhorn_single_torch(update, iters, p, ortho_project)
+    # Theoretical norm of a Sinkhorn-normalized block, used for magnitude restoration
+    target_norm = math.sqrt(block_size)
+
+    for _ in range(iters):
+        # Row L2 norms across the block: G /= S * S^T (outer product in one mul,
+        # then a single broadcast divide -- matches the reference arithmetic)
+        norms = triton_foreach_norm(Gs, dim=2, keepdim=True)  # (batch, bs, 1)
+        torch._foreach_clamp_min_(norms, 1e-12)
+        torch._foreach_sqrt_(norms)
+        outer = torch._foreach_mul(norms, [s.mT for s in norms])
+        torch._foreach_div_(Gs, outer)
+
+        if has_ortho:
+            # Batch-wise Frobenius projection against Q, then restore magnitude
+            qg = torch._foreach_mul(Qs, Gs)
+            dots = triton_foreach_sum([t.view(t.shape[0], -1) for t in qg], dim=1, keepdim=True)  # (batch, 1)
+            torch._foreach_div_(dots, q_norm_sq)
+            torch._foreach_addcmul_(Gs, [d.view(t.shape[0], 1, 1) for d, t in zip(dots, Gs)], Qs, value=-1.0)
+            g_orth = triton_foreach_norm([t.view(t.shape[0], -1) for t in Gs], dim=1, keepdim=True)
+            torch._foreach_clamp_min_(g_orth, 1e-12)
+            scales = torch._foreach_reciprocal(g_orth)
+            torch._foreach_mul_(scales, target_norm)
+            torch._foreach_mul_(Gs, [s.view(t.shape[0], 1, 1) for s, t in zip(scales, Gs)])
+
+    # Gather the upper-triangular entries back into the packed updates (in-place)
+    for u, G in zip(updates, Gs):
+        rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
+        u.copy_(G[batch_idx, rows, cols])
+
+    # Global L2 normalization: update *= sqrt(numel) / max(||update||_2, 1e-12)
+    norms = triton_foreach_norm([u.reshape(-1) for u in updates], dim=0, keepdim=True)
+    torch._foreach_clamp_min_(norms, 1e-12)
+    targets = [torch.full_like(nm, math.sqrt(u.numel())) for nm, u in zip(norms, updates)]
+    torch._foreach_div_(targets, norms)
+    torch._foreach_mul_(updates, targets)
+    return updates
 
 
 def _apply_oft_sinkhorn_single_torch(
