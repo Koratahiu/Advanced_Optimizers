@@ -383,7 +383,7 @@ def triton_foreach_mean(
                 results[i] = r
         return results
 
-    # ---- group by (shape, dtype, device, contiguity, triton_ok) ----------------
+    # group by (shape, dtype, device, contiguity, triton_ok)
     def key(t: torch.Tensor):
         return (tuple(t.shape), t.dtype, t.device, t.is_contiguous(), _triton_ok(t))
 
