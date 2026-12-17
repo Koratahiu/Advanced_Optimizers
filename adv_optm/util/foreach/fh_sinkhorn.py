@@ -3,7 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import triton_foreach_atan2_, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -190,9 +190,8 @@ def foreach_get_sinkhorn_wd_scaler(
     if row_denom:
         torch._foreach_sqrt_(row_denom)
         torch._foreach_sqrt_(col_denom)
-        for i, rd in enumerate(row_denom):
-            row_norms[i].atan2_(row_denom[i])
-            col_norms[i].atan2_(col_denom[i])
+        triton_foreach_atan2_(row_norms, row_denom)
+        triton_foreach_atan2_(col_norms, col_denom)
 
     # Outer product: merges the row and column confidences into a 2D matrix
     wd_scaler = torch._foreach_mul(row_norms, col_norms)

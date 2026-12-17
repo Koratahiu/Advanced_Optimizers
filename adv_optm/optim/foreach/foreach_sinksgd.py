@@ -13,6 +13,7 @@ from ...util.foreach.fh_sinkhorn import (
     foreach_get_sinkhorn_wd_scaler,
 )
 from ...util.foreach.fh_signed_util import foreach_get_signsgd_wd_target
+from ...util.foreach.triton import triton_foreach_atan2_
 
 
 A = 4 / math.pi
@@ -322,8 +323,7 @@ def _foreach_step_vector(
 
     # SNR conditioning: atan2 with denom
     if snr_cond and momentum != 0:
-        for i, _ in enumerate(updates):
-            updates[i].atan2_(denom[i])
+        triton_foreach_atan2_(updates, denom)
 
     if not normed_mt:
         torch._foreach_sign_(updates)

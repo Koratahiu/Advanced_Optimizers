@@ -10,6 +10,7 @@ from ...util.foreach.fh_signed_util import (
     apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
     foreach_get_signsgd_wd_target,
 )
+from ...util.foreach.triton import triton_foreach_atan2_
 
 A = 4 / math.pi
 
@@ -19,7 +20,7 @@ def foreach_step(self, group: dict) -> None:
     """
     Foreach/multi-tensor optimization step for SignSGD_adv.
     Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support (e.g. atan2).
+    list-comprehension style for ops without foreach support.
     """
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
@@ -186,15 +187,17 @@ def _foreach_step_matrix(
 
     # Compute update (momentum or plain gradient)
     if momentum > 0:
-        updates = torch._foreach_clone(momentum_buffers)
+        # normed_grads uses the previous buffer (matches the non-foreach path)
+        normed_grads = None
         if nesterov and normed_mt:
-            # When normed_momentum is True, scale the normalized gradient
-            # using empirical buffer magnitude (SNR recovery)
             nv_coef = momentum if nesterov_coef is None else nesterov_coef
             normed_grads = torch._foreach_abs(momentum_buffers)
             torch._foreach_mul_(normed_grads, grads)
+        # Update the momentum buffer; the update is then computed from the fresh buffer
+        torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
+        updates = torch._foreach_clone(momentum_buffers)
+        if nesterov and normed_mt:
             torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
-            del normed_grads
         elif nesterov:
             nv_coef = momentum if nesterov_coef is None else nesterov_coef
             torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
@@ -203,8 +206,7 @@ def _foreach_step_matrix(
 
     # SNR conditioning: atan2 with denom
     if snr_cond and momentum > 0:
-        for i, _ in enumerate(updates):
-            updates[i].atan2_(denom[i])
+        triton_foreach_atan2_(updates, denom)
 
     if not normed_mt:
         if sso:
@@ -268,15 +270,17 @@ def _foreach_step_vector(
 
     # Compute update
     if momentum > 0:
-        updates = torch._foreach_clone(momentum_buffers)
+        # normed_grads uses the previous buffer (matches the non-foreach path)
+        normed_grads = None
         if nesterov and normed_mt:
-            # When normed_momentum is True, scale the normalized gradient
-            # using empirical buffer magnitude (SNR recovery)
             nv_coef = momentum if nesterov_coef is None else nesterov_coef
             normed_grads = torch._foreach_abs(momentum_buffers)
             torch._foreach_mul_(normed_grads, grads)
+        # Update the momentum buffer; the update is then computed from the fresh buffer
+        torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
+        updates = torch._foreach_clone(momentum_buffers)
+        if nesterov and normed_mt:
             torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
-            del normed_grads
         elif nesterov:
             nv_coef = momentum if nesterov_coef is None else nesterov_coef
             torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
@@ -285,8 +289,7 @@ def _foreach_step_vector(
 
     # SNR conditioning: atan2 with denom
     if snr_cond and momentum > 0:
-        for i, _ in enumerate(updates):
-            updates[i].atan2_(denom[i])
+        triton_foreach_atan2_(updates, denom)
 
     if not normed_mt:
         if sso:

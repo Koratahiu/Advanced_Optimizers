@@ -8,6 +8,7 @@ from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collec
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_update_util import _foreach_get_fisher_wd_scaler
+from ...util.foreach.triton import triton_foreach_atan2_
 
 A = 4 / math.pi
 
@@ -16,7 +17,7 @@ def foreach_step(self, group: dict) -> None:
     """
     Foreach/multi-tensor optimization step.
     Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support (e.g. atan2).
+    list-comprehension style for ops without foreach support.
     """
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
@@ -133,8 +134,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             updates = torch._foreach_clone(g_grads)
 
         if use_atan2:
-            for i, p in enumerate(g_params):
-                updates[i].atan2_(denom[i])
+            triton_foreach_atan2_(updates, denom)
         else:
             torch._foreach_div_(updates, denom)
 

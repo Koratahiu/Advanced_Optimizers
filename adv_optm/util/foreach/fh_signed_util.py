@@ -2,7 +2,7 @@ import torch
 import math
 
 from .. import param_update
-from .triton import triton_foreach_norm
+from .triton import triton_foreach_atan2_, triton_foreach_norm
 
 def apply_stochastic_sign_(
         update: list[torch.Tensor],
@@ -61,8 +61,7 @@ def foreach_get_signsgd_wd_target(
         wd_target = torch._foreach_sign(params)
 
     if denom:
-        for i, _ in enumerate(wd_target):
-            wd_target[i].atan2_(denom[i])
+        triton_foreach_atan2_(wd_target, denom)
         target_norm = torch._foreach_norm(wd_target, ord=2)
         torch._foreach_clamp_min_(target_norm, 1e-8)
     else:
