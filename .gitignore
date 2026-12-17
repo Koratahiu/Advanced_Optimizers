@@ -3,3 +3,4 @@ tests
 dist/
 build/
 *.egg-info/
+AGENTS.md
