@@ -53,7 +53,7 @@ def _oft_sinkhorn_kernel(
     upd_row = upd_ptr + b.to(tl.int64) * n_el
     v = tl.load(upd_row + k_off, mask=mask_k, other=0.0).to(tl.float32)
 
-    # --- build the (bs, bs) block from packed entries: G[i_k, j_k] = v ---
+    # build the (bs, bs) block from packed entries: G[i_k, j_k] = v
     i_off = tl.arange(0, BLOCK_R)
     row_ok = i_off < block_size
     mask_rc = tl.reshape(row_ok, (BLOCK_R, 1)) & tl.reshape(row_ok, (1, BLOCK_R))  # (R, R)
@@ -79,7 +79,7 @@ def _oft_sinkhorn_kernel(
 
     target_norm = tl.sqrt(block_size.to(tl.float32))
 
-    # --- Sinkhorn iterations, entirely in registers ---
+    # Sinkhorn iterations, entirely in registers
     for _ in range(iters):
         # row L2 norms (dim=2), clamp_min(1e-12), sqrt -> S; G /= S * S^T
         ss = tl.sum(G * G, axis=1, keep_dims=True)          # (R, 1)
@@ -94,7 +94,7 @@ def _oft_sinkhorn_kernel(
             g_orth = tl.maximum(tl.sqrt(tl.sum(G * G)), 1e-12)
             G = G * (target_norm / g_orth)
 
-    # --- gather upper-triangular entries back into update (in-place) ---
+    # gather upper-triangular entries back into update (in-place)
     # out[k] = G[i_k, j_k]: select via the (R, R, N) mask, then reduce over R.
     G3 = tl.reshape(G, (BLOCK_R, BLOCK_R, 1))
     out = tl.sum(tl.sum(tl.where(sel, G3, 0.0), axis=0), axis=0)   # (N,)
