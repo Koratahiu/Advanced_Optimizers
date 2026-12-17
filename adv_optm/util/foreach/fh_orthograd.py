@@ -1,0 +1,235 @@
+import torch
+import math
+
+from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_sum, triton_vector_sum
+
+# foreach version of adv_optm\util\OrthoGrad.py
+
+def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tensor], mode: str) -> torch.Tensor:
+    """
+    Projects the gradient `grad` to be orthogonal to the parameter `p`.
+    Supports three modes: 'flattened' (vectorized), 'iterative' (matrix-wise),
+    and 'per_row' (row-wise single pass).
+    use torch._foreach ops.
+    """
+    if mode == 'disabled':
+        return grad
+    elif mode == 'flattened':
+        return foreach_flattened_ortho_project(p, grad)
+    elif mode == 'iterative':
+        return foreach_iterative_ortho_project(p, grad, iters=3)
+    elif mode == 'per_row':
+        return foreach_per_row_ortho_project(p, grad)
+    else:
+        raise ValueError(
+            f"Unknown orthogonal_gradient mode {mode!r}. "
+            "Expected one of: 'disabled', 'flattened', 'iterative', 'per_row'."
+        )
+
+
+def foreach_per_row_ortho_project(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+) -> list[torch.Tensor]:
+    """
+    Row-wise OrthoGrad (foreach): projects each row of the gradient to be
+    orthogonal to the corresponding row of the parameter matrix in a single
+    pass, preserving the original per-row gradient magnitude.
+    Vector tensors fall back to the flattened foreach version.
+    """
+    vec_params, vec_grads = [], []
+    mat_params, mat_grads = [], []
+    for p, g in zip(params, grads):
+        is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
+        if is_vector:
+            vec_params.append(p)
+            vec_grads.append(g)
+        else:
+            mat_params.append(p)
+            mat_grads.append(g)
+
+    # Vector tensors: use flattened foreach version
+    vec_results = foreach_flattened_ortho_project(vec_params, vec_grads) if vec_params else []
+
+    # Matrix tensors: per-row projection (block sizes/widths differ across
+    # tensors, so this runs as a per-tensor loop)
+    mat_results = [_per_row_ortho_project_single(p, g) for p, g in zip(mat_params, mat_grads)]
+
+    # Reassemble in original order
+    result = []
+    vi = mi = 0
+    for p, g in zip(params, grads):
+        is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
+        if is_vector:
+            result.append(vec_results[vi])
+            vi += 1
+        else:
+            result.append(mat_results[mi])
+            mi += 1
+    return result
+
+
+def _per_row_ortho_project_single(p: torch.Tensor, grad: torch.Tensor) -> torch.Tensor:
+    """
+    Per-tensor implementation of per_row_ortho_project (mirrors
+    adv_optm.util.OrthoGrad.per_row_ortho_project).
+    """
+    original_shape = grad.shape
+    original_dtype = grad.dtype
+
+    grad_2d = grad.view(grad.shape[0], -1).float()
+    param_2d = p.view(p.shape[0], -1).float()
+
+    # Magnitude Preservation (per row): capture pre-projection norms first
+    norm_lb = 1 / math.sqrt(grad_2d.shape[1])
+    target_norm = grad_2d.norm(p=2, dim=1, keepdim=True).clamp_min_(norm_lb)
+
+    # Per-row projection: g_i = g_i - (p_i * <p_i, g_i> / ||p_i||^2)
+    p_norm_sq = triton_vector_sum(param_2d * param_2d, dim=1, keepdim=True).add_(1e-30)
+    dot_prod = triton_vector_sum(param_2d * grad_2d, dim=1, keepdim=True)
+    proj = dot_prod / p_norm_sq
+    grad_2d.addcmul_(proj, param_2d, value=-1.0)
+
+    g_orth_norm = grad_2d.norm(p=2, dim=1, keepdim=True).clamp_min_(norm_lb)
+    grad_2d.mul_(target_norm / g_orth_norm)
+
+    return grad_2d.view(original_shape).to(original_dtype)
+
+def foreach_iterative_ortho_project(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    inplace: bool = False,
+    iters: int = 3,
+) -> list[torch.Tensor]:
+    """
+    Applies iterative alternating orthogonal projection to 2D parameter/gradient matrices
+    using torch._foreach ops. Projects along rows and columns sequentially, alternating dimensions.
+    Vector tensors fall back to foreach_flattened_ortho_project.
+    """
+    vec_params, vec_grads = [], []
+    mat_params, mat_grads = [], []
+    for p, g in zip(params, grads):
+        is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
+        if is_vector:
+            vec_params.append(p)
+            vec_grads.append(g)
+        else:
+            mat_params.append(p.view(p.shape[0], -1))
+            mat_grads.append(g.view(g.shape[0], -1))
+
+    # Vector tensors: use flattened foreach version
+    vec_results = foreach_flattened_ortho_project(vec_params, vec_grads, inplace) if vec_params else []
+
+    # Matrix tensors: foreach iterative version
+    if mat_params:
+        mat_results = _foreach_iterative_ortho_project_matrix(mat_params, mat_grads, iters)
+    else:
+        mat_results = []
+
+    # Reassemble in original order, restoring original shapes for matrices
+    result = []
+    vi = mi = 0
+    for p, g in zip(params, grads):
+        is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
+        if is_vector:
+            result.append(vec_results[vi])
+            vi += 1
+        else:
+            result.append(mat_results[mi].view(g.shape))
+            mi += 1
+    return result
+
+
+def _foreach_iterative_ortho_project_matrix(
+    params_2d: list[torch.Tensor],
+    grads_2d: list[torch.Tensor],
+    iters: int,
+) -> list[torch.Tensor]:
+    """
+    Foreach implementation of iterative_ortho_project for 2D matrices.
+    """
+    g = grads_2d
+    w = params_2d
+    m, n = w[0].shape
+
+    dim = 0 # row_first
+
+    # Pre-compute per-tensor norm-squared along each dim
+    w_sq = torch._foreach_mul(w, w)
+    p_norm_sq_dim = triton_foreach_sum(w_sq, dim=dim, keepdim=True)
+    torch._foreach_add_(p_norm_sq_dim, 1e-30)
+    p_norm_sq_adim = triton_foreach_sum(w_sq, dim=1 - dim, keepdim=True)
+    torch._foreach_add_(p_norm_sq_adim, 1e-30)
+    del w_sq
+    norm_lb_dim = 1 / math.sqrt(m)
+    norm_lb_adim = 1 / math.sqrt(n)
+    target_norm_dim = triton_foreach_norm(g, dim=dim, keepdim=True)
+    target_norm_adim = triton_foreach_norm(g, dim=1 - dim, keepdim=True)
+    torch._foreach_clamp_min_(target_norm_dim, 1e-8)
+    torch._foreach_clamp_min_(target_norm_adim, 1e-8)
+
+    for _ in range(iters):
+        # First dimension (row)
+        dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=dim, keepdim=True)
+        projs = torch._foreach_div_(dots, p_norm_sq_dim)
+        torch._foreach_addcmul_(g, projs, w, value=-1.01)
+        g_norms = triton_foreach_norm(g, dim=dim, keepdim=True)
+        torch._foreach_clamp_min_(g_norms, norm_lb_dim)
+        torch._foreach_mul_(g, target_norm_dim)
+        torch._foreach_div_(g, g_norms)
+
+        # Second dimension (col)
+        dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=1 - dim, keepdim=True)
+        projs = torch._foreach_div_(dots, p_norm_sq_adim)
+        torch._foreach_addcmul_(g, projs, w, value=-1.01)
+        g_norms = triton_foreach_norm(g, dim=1 - dim, keepdim=True)
+        torch._foreach_clamp_min_(g_norms, norm_lb_adim)
+        torch._foreach_mul_(g, target_norm_adim)
+        torch._foreach_div_(g, g_norms)
+
+    return g
+
+
+def foreach_flattened_ortho_project(
+    params: list[torch.Tensor],
+    grads: list[torch.Tensor],
+    inplace: bool = False,
+) -> list[torch.Tensor]:
+    """
+    Orthogonally projects gradient(s) onto the tangent space of parameter(s)
+    and rescales to preserve the original gradient norm using torch._foreach ops.
+    """
+    if not params:
+        return []
+    w = params
+    g = grads
+    # Compute dot(w_i, g_i) -- fused foreach dot (one launch per shape/stride/dtype group;
+    # falls back to torch.dot per pair for shapes/dtypes Triton cannot handle)
+    dots = triton_foreach_dot(
+        [w_i.reshape(-1) for w_i in w],
+        [g_i.reshape(-1) for g_i in g],
+    )
+    # Compute ||w||^2 + 1e-30 across all tensors in 1 multi-tensor launch
+    w_norms = torch._foreach_norm(w, 2)
+    w_norm_sq = torch._foreach_mul(w_norms, w_norms)
+    torch._foreach_add_(w_norm_sq, 1e-30)
+    # proj = dot(w, g) / (||w||^2 + 1e-30)
+    projs = torch._foreach_div_(dots, w_norm_sq)
+    # Compute ||g||
+    g_norms = torch._foreach_norm(g, 2)
+    # g_orth = g - w * proj
+    w_projs = torch._foreach_mul(w, projs)
+    if inplace:
+        # Modify g in-place: g <- g - w * proj
+        torch._foreach_sub_(g, w_projs)
+        g_orth = g
+    else:
+        g_orth = torch._foreach_sub(g, w_projs)
+    # Compute ||g_orth|| + 1e-30 using foreach norms
+    g_orth_norms = torch._foreach_norm(g_orth, 2)
+    torch._foreach_add_(g_orth_norms, 1e-30)
+    # scale = ||g|| / (||g_orth|| + 1e-30)
+    scales = torch._foreach_div(g_norms, g_orth_norms)
+    # In-place rescale g_orth: g_orth_scaled = g_orth * scale
+    torch._foreach_mul_(g_orth, scales)
+    return g_orth
