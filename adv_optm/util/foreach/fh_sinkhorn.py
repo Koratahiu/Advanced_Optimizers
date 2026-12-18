@@ -3,7 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import triton_foreach_atan2_, triton_foreach_bmm, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -283,19 +283,18 @@ def foreach_apply_oft_sinkhorn(
     return results
 
 
-def _foreach_oft_sinkhorn_group(
+def _build_oft_blocks(
     updates: list[Tensor],
     params: list[Tensor] | None,
     block_size: int,
-    iters: int,
     has_ortho: bool,
-) -> list[Tensor]:
+) -> tuple[list[Tensor], list[Tensor] | None, list[Tensor] | None]:
     """
-    Skew-symmetric OFT Sinkhorn for a list of updates sharing one block size and
-    device, using ``torch._foreach_*`` ops and Triton foreach kernels. Mirrors
-    adv_optm.util.sinkhorn.apply_oft_sinkhorn for each tensor; updates in-place.
+    Builds the per-tensor skew-symmetric OFT blocks: Gs (batch, bs, bs) from
+    the packed updates and, when has_ortho, the parameter blocks Qs plus the
+    per-block squared Frobenius norms q_norm_sq (batch, 1). Shared by the
+    plain and spectral OFT Sinkhorn paths.
     """
-    # Build the skew-symmetric gradient blocks G: (batch, bs, bs) per tensor
     Gs: list[Tensor] = []
     for u in updates:
         rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
@@ -303,10 +302,10 @@ def _foreach_oft_sinkhorn_group(
         G.index_put_((batch_idx, rows, cols), u)
         Gs.append(G - G.mT)
 
-    # Skew-symmetric parameter blocks Q and per-block squared Frobenius norms
     Qs: list[Tensor] | None = None
-    q_norm_sq: list[Tensor] | None = None  # (batch, 1) per tensor
+    q_norm_sq: list[Tensor] | None = None
     if has_ortho:
+        assert params is not None
         Qs = []
         for i, p in enumerate(params):
             rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, p.shape[0], p.device)
@@ -317,7 +316,32 @@ def _foreach_oft_sinkhorn_group(
         q_norm_sq = triton_foreach_sum([t.view(t.shape[0], -1) for t in qq], dim=1, keepdim=True)
         torch._foreach_add_(q_norm_sq, 1e-30)
         del qq
+    return Gs, Qs, q_norm_sq
 
+
+def _gather_oft_blocks(updates: list[Tensor], Gs: list[Tensor], block_size: int) -> None:
+    """Gathers the upper-triangular entries of the skew-symmetric blocks back
+    into the packed updates (in-place)."""
+    for u, G in zip(updates, Gs):
+        rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
+        u.copy_(G[batch_idx, rows, cols])
+
+
+def _foreach_oft_sinkhorn_iters(
+    Gs: list[Tensor],
+    Qs: list[Tensor] | None,
+    q_norm_sq: list[Tensor] | None,
+    block_size: int,
+    iters: int,
+    has_ortho: bool,
+) -> None:
+    """
+    Skew-symmetric Sinkhorn normalization loop, in-place on Gs: row L2 norms
+    -> G /= S * S^T, plus the optional per-block OrthoGrad projection against
+    Qs and magnitude restoration. Mirrors the per-tensor loop in
+    adv_optm.util.sinkhorn.apply_oft_sinkhorn with torch._foreach_* ops and
+    Triton foreach kernels.
+    """
     # Theoretical norm of a Sinkhorn-normalized block, used for magnitude restoration
     target_norm = math.sqrt(block_size)
 
@@ -342,10 +366,35 @@ def _foreach_oft_sinkhorn_group(
             torch._foreach_mul_(scales, target_norm)
             torch._foreach_mul_(Gs, [s.view(t.shape[0], 1, 1) for s, t in zip(scales, Gs)])
 
-    # Gather the upper-triangular entries back into the packed updates (in-place)
-    for u, G in zip(updates, Gs):
-        rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
-        u.copy_(G[batch_idx, rows, cols])
+
+def _foreach_stability_mask(norms: list[Tensor], threshold: float) -> list[Tensor]:
+    """
+    mask = float(norm >= threshold) via the sign trick used by the other
+    foreach spectral paths (foreach_spectral_normalization, ...
+    apply_foreach_spectral_riemannian_oft). Equivalent to the reference's
+    torch.where(norm >= threshold, ...) except at exactly norm == threshold
+    (a measure-zero event).
+    """
+    diff = torch._foreach_sub(norms, threshold)
+    torch._foreach_sign_(diff)
+    return torch._foreach_div_(torch._foreach_add_(diff, 1.0), 2.0)
+
+
+def _foreach_oft_sinkhorn_group(
+    updates: list[Tensor],
+    params: list[Tensor] | None,
+    block_size: int,
+    iters: int,
+    has_ortho: bool,
+) -> list[Tensor]:
+    """
+    Skew-symmetric OFT Sinkhorn for a list of updates sharing one block size and
+    device, using ``torch._foreach_*`` ops and Triton foreach kernels. Mirrors
+    adv_optm.util.sinkhorn.apply_oft_sinkhorn for each tensor; updates in-place.
+    """
+    Gs, Qs, q_norm_sq = _build_oft_blocks(updates, params, block_size, has_ortho)
+    _foreach_oft_sinkhorn_iters(Gs, Qs, q_norm_sq, block_size, iters, has_ortho)
+    _gather_oft_blocks(updates, Gs, block_size)
 
     # Global L2 normalization: update *= sqrt(numel) / max(||update||_2, 1e-12)
     norms = triton_foreach_norm([u.reshape(-1) for u in updates], dim=0, keepdim=True)
@@ -426,102 +475,115 @@ def foreach_apply_spectral_oft_sinkhorn(
     """
     Foreach version of apply_spectral_oft_sinkhorn: applies Spectral
     Normalization directly on the skew-symmetric OFT gradient blocks,
-    including the power-iteration state updates. Updates are normalized
-    and scaled in-place.
+    including the power-iteration state updates. Tensors are grouped by
+    (block size, device, dtype); each group runs the skew-symmetric Sinkhorn
+    loop, the per-block power-iteration update of the spectral state and the
+    spectral scaling with ``torch._foreach_*`` ops and Triton foreach kernels
+    (``triton_foreach_bmm`` / ``triton_foreach_norm`` / ``triton_foreach_sum``),
+    so each group costs a constant number of launches regardless of the number
+    of tensors. Updates are normalized and scaled in-place.
     """
-    results = []
-    for p, update in zip(params, updates):
-        state = self.state[p]
-        results.append(_apply_spectral_oft_sinkhorn_single(p, update, lr, iters, state, ortho_project))
+    results: list[Tensor | None] = [None] * len(updates)
+    if not updates:
+        return results
+
+    # Group by (block size, device, dtype): n_el = C(bs, 2) determines the block
+    # size; the fused bmm/norm kernels and torch._foreach ops need a single
+    # device/dtype per list.
+    groups: dict[tuple[int, torch.device, torch.dtype], list[int]] = {}
+    for i, p in enumerate(params):
+        n_el = p.shape[-1]
+        bs = int((1 + math.sqrt(1 + 8 * n_el)) / 2)
+        groups.setdefault((bs, p.device, p.dtype), []).append(i)
+
+    for (bs, _device, _dtype), idx in groups.items():
+        g_params = [params[i] for i in idx]
+        g_updates = [updates[i] for i in idx]
+        _foreach_spectral_oft_sinkhorn_group(self, g_params, g_updates, bs, iters, ortho_project, lr)
+        for i in idx:
+            results[i] = updates[i]
     return results
 
 
-def _apply_spectral_oft_sinkhorn_single(
-    p: Tensor,
-    update: Tensor,
-    lr: float,
-    iters: int = 5,
-    state: dict | None = None,
-    ortho_project: bool = False,
-) -> Tensor:
+def _foreach_spectral_oft_sinkhorn_group(
+    self,
+    params: list[Tensor],
+    updates: list[Tensor],
+    block_size: int,
+    iters: int,
+    has_ortho: bool,
+    lr: float | Tensor,
+) -> None:
     """
-    Per-tensor implementation of apply_spectral_oft_sinkhorn (mirrors
-    adv_optm.util.sinkhorn.apply_spectral_oft_sinkhorn).
+    Spectral OFT Sinkhorn for a list of updates sharing one block size, device
+    and dtype. Mirrors adv_optm.util.sinkhorn.apply_spectral_oft_sinkhorn per
+    tensor: the skew-symmetric Sinkhorn loop (shared with the plain OFT path,
+    but without its final global L2 normalization), the per-block
+    power-iteration update of the spectral state and the spectral scaling.
+    Updates in-place.
     """
-    n_el = p.shape[-1]
-    block_size = int((1 + math.sqrt(1 + 8 * n_el)) / 2)
-    device, dtype = p.device, p.dtype
-    batch_size = update.shape[0]
-    rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, batch_size, device)
+    # Build skew-symmetric update blocks G (+ parameter blocks Q for OrthoGrad)
+    Gs, Qs, q_norm_sq = _build_oft_blocks(updates, params, block_size, has_ortho)
 
-    orig_shape = p.shape
+    # Skew-symmetric Sinkhorn loop
+    _foreach_oft_sinkhorn_iters(Gs, Qs, q_norm_sq, block_size, iters, has_ortho)
+    _gather_oft_blocks(updates, Gs, block_size)
 
-    # Align the scale of p with the forward pass
-    scale_factor = getattr(p, '_oft_scale_factor', 1.0)
+    # ---- Power iteration for the per-block spectral norm estimate ----
+    dtype = updates[0].dtype
+    u_3d = [self.state[p]['spectral_u'].unsqueeze(-1).to(dtype) for p in params]
+    v_3d = [self.state[p]['spectral_v'].unsqueeze(-1).to(dtype) for p in params]
 
-    # Initialize matrices
-    G = torch.zeros(batch_size, block_size, block_size, device=device, dtype=dtype)
+    # v_raw = G^T @ u (triton_foreach_bmm handles the G.mT views without a copy)
+    v_raws = triton_foreach_bmm([g.mT for g in Gs], u_3d)
+    v_norms = triton_foreach_norm(v_raws, dim=1, keepdim=True)
 
-    # Construct skew-symmetric gradient matrix G
-    G.index_put_((batch_idx, rows, cols), update)
-    G = G - G.transpose(-2, -1)
+    # Stability mask: mask = (sign(norm - 1e-6) + 1) / 2  (1.0 if >= 1e-6 else 0.0)
+    mask_v = _foreach_stability_mask(v_norms, 1e-6)
 
-    # If OrthoGrad is enabled, construct the skew-symmetric parameter matrix Q
-    if ortho_project and p is not None:
-        Q = torch.zeros_like(G)
-        p_flat = p.view(batch_size, -1)
-        Q.index_put_((batch_idx, rows, cols), p_flat)
-        Q = Q - Q.transpose(-2, -1)
-        # Compute the squared Frobenius norm for each block (batch-wise)
-        Q_norm_sq = torch.sum(Q * Q, dim=(1, 2), keepdim=True).add_(1e-30)
-        # Theoretical norm of a Sinkhorn-normalized matrix to restore magnitude
-        target_norm = math.sqrt(block_size)
+    # candidate_v = v_raws / clamp_min(v_norms, 1e-8)
+    torch._foreach_clamp_min_(v_norms, 1e-8)
+    torch._foreach_div_(v_raws, v_norms)
 
-    for _ in range(iters):
-        norms = torch.linalg.vector_norm(G, ord=2, dim=2, keepdim=True).clamp_min_(1e-12)
-        S = norms.sqrt_()
-        G.div_(S * S.mT)
+    # next_v = v_state + mask_v * (candidate_v - v_state), in-place on v_raws
+    torch._foreach_sub_(v_raws, v_3d)
+    torch._foreach_mul_(v_raws, mask_v)
+    torch._foreach_add_(v_raws, v_3d)
+    next_v = v_raws
 
-        # OrthoGrad step
-        if ortho_project and p is not None:
-            # Batch-wise Frobenius inner product
-            dot_prod = torch.sum(Q * G, dim=(1, 2), keepdim=True)
-            proj = dot_prod / Q_norm_sq
-            # Subtract projection
-            G.addcmul_(proj, Q, value=-1.0)
-            # Restore magnitude
-            g_orth_norm = torch.linalg.vector_norm(G, ord=2, dim=(1, 2), keepdim=True).clamp_min_(1e-12)
-            G.mul_(target_norm / g_orth_norm)
+    # u_raw = G @ next_v (kept raw: sigma below needs the unnormalized product)
+    u_raws = triton_foreach_bmm(Gs, next_v)
+    u_norms = triton_foreach_norm(u_raws, dim=1, keepdim=True)
+    mask_u = _foreach_stability_mask(u_norms, 1e-6)
 
-    update.copy_(G[batch_idx, rows, cols])
+    torch._foreach_clamp_min_(u_norms, 1e-8)
+    candidate_u = torch._foreach_div(u_raws, u_norms)
 
-    # Spectral Normalization on G
-    u_state = state['spectral_u'].unsqueeze(-1).to(dtype)
-    v_state = state['spectral_v'].unsqueeze(-1).to(dtype)
-    # Power Iteration step to estimate the largest singular value (sigma)
-    # Update v (Right Singular Vector)
-    v_raw = triton_bmm(G.mT, u_state)
-    v_norm = torch.linalg.vector_norm(v_raw, dim=1, keepdim=True)
-    candidate_v = v_raw / v_norm.clamp_min(1e-8)
-    next_v = torch.where(v_norm >= 1e-6, candidate_v, v_state)
-    # Update u (Left Singular Vector)
-    u_raw = triton_bmm(G, next_v)
-    u_norm = torch.linalg.vector_norm(u_raw, dim=1, keepdim=True)
-    candidate_u = u_raw / u_norm.clamp_min(1e-8)
-    next_u = torch.where(u_norm >= 1e-6, candidate_u, u_state)
-    state['spectral_v'].copy_(next_v.squeeze(-1))
-    state['spectral_u'].copy_(next_u.squeeze(-1))
+    # next_u = u_state + mask_u * (candidate_u - u_state)
+    torch._foreach_sub_(candidate_u, u_3d)
+    torch._foreach_mul_(candidate_u, mask_u)
+    torch._foreach_add_(candidate_u, u_3d)
+    next_u = candidate_u
 
-    # Estimate sigma (The spectral norm) for each block
-    sigma = triton_vector_sum(next_u * u_raw, dim=1, keepdim=True)
+    # Write the power-iteration state back in-place (the lists above are
+    # rebuilt from self.state[p] every step; the state tensors persist)
+    for p, nu, nv in zip(params, next_u, next_v):
+        self.state[p]['spectral_u'].copy_(nu.squeeze(-1))
+        self.state[p]['spectral_v'].copy_(nv.squeeze(-1))
 
-    # Squeeze out the last dimension so shape becomes (batch_size, 1)
-    sigma = sigma.squeeze(-1)
+    # ---- Spectral scaling ----
+    # sigma = sum(next_u * u_raw, dim=1) -> (batch, 1), the per-block spectral
+    # norm estimate; mirror the reference arithmetic scale = lr * (ts / sigma)
+    sigmas = triton_foreach_sum(torch._foreach_mul(next_u, u_raws), dim=1)
 
-    target_scale = 0.5 * scale_factor
     spectral_eps = 1.0 / (2.0 * math.sqrt(block_size))
-
-    # Apply the clamp and scaling block-wise
-    scale = lr * (target_scale / sigma.clamp_min(spectral_eps))
-
-    return update.mul_(scale).view(orig_shape)
+    torch._foreach_clamp_min_(sigmas, spectral_eps)
+    scale_factors = [getattr(p, '_oft_scale_factor', 1.0) for p in params]
+    target_buf = torch.tensor(
+        [0.5 * sf for sf in scale_factors],
+        device=updates[0].device,
+        dtype=sigmas[0].dtype,
+    )
+    scales = torch._foreach_div(list(target_buf.unbind(0)), sigmas)  # ts / sigma
+    torch._foreach_mul_(scales, lr)                                  # lr * (ts / sigma)
+    torch._foreach_mul_(updates, scales)

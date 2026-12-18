@@ -3,6 +3,7 @@ import torch
 import math
 
 from ...util.scaled_optm import scale_eps
+from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars
 
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
@@ -118,7 +119,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     # Group tensors by (device, dtype) for foreach ops
-    grouped = _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps)
+    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps)
 
     for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
 
@@ -146,11 +147,20 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             triton_foreach_atan2_(g_grads, denom)
         else:
             torch._foreach_div_(g_grads, denom)
-            # Clip normalized gradient
+            # Clip normalized gradient. Per-parameter: the reference clips with
+            # clip_lambda(state['step']) per param, and steps can diverge within
+            # a (device, dtype) group when params join it at different times
+            # (e.g. a param whose grad was None on an earlier step). foreach
+            # lists need device-matched tensors (a single CPU tensor would be
+            # treated as a scalar; a list of CPU tensors raises).
             if clip_lambda is not None:
-                clip_val = clip_lambda(g_steps[0])
-                torch._foreach_clamp_min_(g_grads, -clip_val)
-                torch._foreach_clamp_max_(g_grads, clip_val)
+                device = g_grads[0].device
+                clip_vals = []
+                for s in g_steps:
+                    cv = clip_lambda(s)
+                    clip_vals.append(cv.to(device) if isinstance(cv, torch.Tensor) else torch.tensor(float(cv), device=device))
+                torch._foreach_clamp_min_(g_grads, [-cv for cv in clip_vals])
+                torch._foreach_clamp_max_(g_grads, clip_vals)
 
         # First moment update: m_t = lerp(m_{t-1}, normalized_grad, 1 - beta1)
         if use_mt:
@@ -187,23 +197,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             anchors=group_anchors if cwd != 0.0 else None,
         )
 
-
-def _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps):
-    """Groups tensors by (device, dtype) for foreach operations."""
-    groups: dict = {}
-    for i in range(len(params)):
-        key = (params[i].device, params[i].dtype)
-        if key not in groups:
-            groups[key] = [[], [], [], [], []]
-        groups[key][0].append(params[i])
-        groups[key][1].append(grads[i])
-        if exp_avgs:
-            groups[key][2].append(exp_avgs[i])
-        else:
-            groups[key][2].append(None)
-        groups[key][3].append(exp_avg_sqs[i])
-        groups[key][4].append(state_steps[i])
-    return groups
 
 @torch.no_grad()
 def _foreach_init_vt(state, grad):

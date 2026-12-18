@@ -112,9 +112,8 @@ def _foreach_collect_spectral_vars(
     lr_list = lr if isinstance(lr, (list, tuple)) else [lr] * len(params)
     for p, l in zip(params, lr_list):
         state = self.state[p]
-        if 'spectral_u' in state:
-            u_states.append(state['spectral_u'])
-            v_states.append(state['spectral_v'])
+        u_states.append(state['spectral_u'])
+        v_states.append(state['spectral_v'])
         d_out = p.shape[0]
         d_in = p.numel() // d_out
         target_scale = 1 if getattr(p, '_is_lora_A', False) else math.sqrt(d_out / d_in)

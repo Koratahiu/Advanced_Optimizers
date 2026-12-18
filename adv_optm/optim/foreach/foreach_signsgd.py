@@ -4,9 +4,10 @@ from torch import Tensor
 import math
 
 from ...util import param_update
+from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
-from ...util.foreach.fh_param_update import foreach_apply_parameter_update, foreach_precompute_sr_noise
+from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_signed_util import (
     apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
     foreach_get_signsgd_wd_target,
@@ -30,7 +31,6 @@ def foreach_step(self, group: dict) -> None:
     grads = [p.grad for p in params]
 
     momentum_buffers = []
-    state_steps = []
     anchors = []
     cwd = group.get('centered_wd', 0.0)
 
@@ -41,7 +41,6 @@ def foreach_step(self, group: dict) -> None:
         if momentum > 0:
             momentum_buffers.append(state['exp_avg'])
         state['step'] += 1
-        state_steps.append(torch.tensor(state['step']))
 
         # Collect anchor for centered_wd (full mode only in foreach). Keep the
         # list aligned with params: None for params without an anchor (e.g.
@@ -105,7 +104,7 @@ def foreach_step(self, group: dict) -> None:
     else:
         foreach_step_fn = _foreach_step
 
-    foreach_step_fn(self, group, params, grads, momentum_buffers, state_steps, anchor_groups, lr, sr_noise, sso_upd, sso_wd, sso_cwd)
+    foreach_step_fn(self, group, params, grads, momentum_buffers, anchor_groups, lr, sr_noise, sso_upd, sso_wd, sso_cwd)
 
 
 @torch.no_grad()
@@ -115,7 +114,6 @@ def _foreach_step(
     params,
     grads,
     momentum_buffers,
-    state_steps,
     anchor_groups,
     lr,
     sr_noise=None,
@@ -137,9 +135,9 @@ def _foreach_step(
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     # Group tensors by (device, dtype) for foreach ops
-    grouped = _group_by_device_dtype(params, grads, momentum_buffers, state_steps, sr_noise, sso_upd, sso_wd, sso_cwd)
+    grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_noise, sso_upd, sso_wd, sso_cwd)
 
-    for (g_params, g_grads, g_momentum_buffers, g_steps, g_sr_noise, g_nupd, g_nwd, g_ncwd) in grouped.values():
+    for (g_params, g_grads, g_momentum_buffers, g_sr_noise, g_nupd, g_nwd, g_ncwd) in grouped.values():
         if len(g_params) == 0:
             continue
 
@@ -167,7 +165,7 @@ def _foreach_step(
             group_anchors = anchor_groups.get(
                 (mat_params[0].device, mat_params[0].dtype, False), None) if cwd != 0.0 else None
             mat_updates, mat_wd_targets, mat_cwd_targets = _foreach_step_matrix(
-                self, mat_params, mat_grads, mat_mbufs, g_steps, group,
+                self, mat_params, mat_grads, mat_mbufs, group,
                 momentum, sso, normed_mt, nesterov, nesterov_coef,
                 snr_cond, geometric_wd, lr, anchors=group_anchors,
                 noise_upd=mat_nupd, noise_wd=mat_nwd, noise_cwd=mat_ncwd,
@@ -185,7 +183,7 @@ def _foreach_step(
             group_anchors = anchor_groups.get(
                 (vec_params[0].device, vec_params[0].dtype, True), None) if cwd != 0.0 else None
             vec_updates, vec_wd_targets, vec_cwd_targets = _foreach_step_vector(
-                self, vec_params, vec_grads, vec_mbufs, g_steps, group,
+                self, vec_params, vec_grads, vec_mbufs, group,
                 momentum, sso, normed_mt, nesterov, nesterov_coef,
                 snr_cond, geometric_wd, lr, anchors=group_anchors,
             )
@@ -204,7 +202,6 @@ def _foreach_step_matrix(
     params,
     grads,
     momentum_buffers,
-    state_steps,
     group,
     momentum,
     sso,
@@ -318,7 +315,6 @@ def _foreach_step_vector(
     params,
     grads,
     momentum_buffers,
-    state_steps,
     group,
     momentum,
     sso,
@@ -405,23 +401,4 @@ def _foreach_step_vector(
         torch._foreach_mul_(updates, scaling)
 
     return updates, wd_targets, cwd_targets
-
-
-def _group_by_device_dtype(params, grads, momentum_buffers, state_steps, sr_noise=None, sso_upd=None, sso_wd=None, sso_cwd=None):
-    """Groups tensors by (device, dtype) for foreach operations."""
-    groups: dict = {}
-    for i in range(len(params)):
-        key = (params[i].device, params[i].dtype)
-        if key not in groups:
-            groups[key] = [[], [], [], [], [], [], [], []]
-        groups[key][0].append(params[i])
-        groups[key][1].append(grads[i])
-        # momentum_buffers may be empty when momentum=0
-        groups[key][2].append(momentum_buffers[i] if momentum_buffers else None)
-        groups[key][3].append(state_steps[i])
-        groups[key][4].append(sr_noise[i] if sr_noise is not None else None)
-        groups[key][5].append(sso_upd[i] if sso_upd is not None else None)
-        groups[key][6].append(sso_wd[i] if sso_wd is not None else None)
-        groups[key][7].append(sso_cwd[i] if sso_cwd is not None else None)
-    return groups
 

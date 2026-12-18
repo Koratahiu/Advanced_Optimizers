@@ -163,29 +163,6 @@ def _apply_weight_decay(
             del decay_target
 
 
-def foreach_precompute_sr_noise(optimizer, params: list[torch.Tensor] | tuple[Tensor, ...]) -> list[Tensor | None] | None:
-    """
-    Pre-generates the stochastic-rounding random int tensors for all bf16
-    params, in param order (None entries for non-bf16 params). Mirrors the
-    non-foreach compiled path, which pre-generates random_int_tensor per param
-    in step_parameter before the compiled region; drawing here (outside any
-    compiled function) keeps torch.Generator-based RNG out of the graph —
-    generator ops are not fullgraph-compile friendly — and consumes the
-    seeded generator in the same order as the reference path.
-
-    Returns None when stochastic rounding is off.
-    """
-    if not getattr(optimizer, 'stochastic_rounding', False):
-        return None
-    noise: list[Tensor | None] = []
-    for p in params:
-        if p.dtype == torch.bfloat16:
-            noise.append(param_update._get_random_int_for_sr(p))
-        else:
-            noise.append(None)
-    return noise
-
-
 def foreach_apply_parameter_update(
     self,
     params: list[torch.Tensor] | tuple[Tensor, ...],
@@ -214,9 +191,10 @@ def foreach_apply_parameter_update(
         decoupled: Whenever to use the true decoupled weight decay.
         random_int_tensors: Optional pre-generated random int tensors for
             stochastic rounding, aligned with `params` (None entries for
-            non-bf16 params). Required for the `torch.compile` path (see
-            foreach_precompute_sr_noise); when absent, noise is drawn per
-            param inside copy_stochastic_ instead.
+            non-bf16 params). Used by the SignSGD foreach path to pre-draw
+            SR noise interleaved with the SSO noise draws (RNG order must
+            mirror the reference); when absent, noise is drawn per param
+            inside copy_stochastic_ instead.
         wd_scaler: A multiplier/tensor to scale the calculated wd/cwd magnitude (e.g. for Fisher Adam WD).
 
     Note:
