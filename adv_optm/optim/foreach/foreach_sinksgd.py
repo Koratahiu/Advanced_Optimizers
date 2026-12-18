@@ -5,7 +5,7 @@ import math
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
-from ...util.foreach.fh_param_update import foreach_apply_parameter_update
+from ...util.foreach.fh_param_update import foreach_apply_parameter_update, foreach_precompute_sr_noise
 from ...util.foreach.fh_sinkhorn import (
     foreach_apply_sr_sinkhorn,
     foreach_apply_oft_sinkhorn,
@@ -63,6 +63,12 @@ def foreach_step(self, group: dict) -> None:
             anchor_groups[key].append(anchors[i])
 
     lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
+
+    # Pre-generate stochastic-rounding noise OUTSIDE the compiled region
+    # (Generator ops are not fullgraph-compile friendly), in param order so
+    # RNG consumption matches the non-foreach reference.
+    sr_noise = foreach_precompute_sr_noise(self, params)
+
     if group.get('compiled_optimizer', False):
         self._compiled_foreach_step = torch.compile(
             _foreach_step,
@@ -73,7 +79,7 @@ def foreach_step(self, group: dict) -> None:
     else:
         foreach_step_fn = _foreach_step
 
-    foreach_step_fn(self, group, params, grads, momentum_buffers, state_steps, anchor_groups, lr)
+    foreach_step_fn(self, group, params, grads, momentum_buffers, state_steps, anchor_groups, lr, sr_noise)
 
 
 @torch.no_grad()
@@ -86,6 +92,7 @@ def _foreach_step(
     state_steps,
     anchor_groups,
     lr,
+    sr_noise=None,
 ) -> None:
     momentum = group['momentum']
     normed_mt = group.get('normed_momentum', False)
@@ -103,25 +110,27 @@ def _foreach_step(
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     # Group tensors by (device, dtype) for foreach ops
-    grouped = _group_by_device_dtype(params, grads, momentum_buffers, state_steps)
+    grouped = _group_by_device_dtype(params, grads, momentum_buffers, state_steps, sr_noise)
 
-    for (g_params, g_grads, g_momentum_buffers, g_steps) in grouped.values():
+    for (g_params, g_grads, g_momentum_buffers, g_steps, g_sr_noise) in grouped.values():
         if len(g_params) == 0:
             continue
 
         # Separate vector and matrix params
-        vec_params, vec_grads, vec_mbufs = [], [], []
-        mat_params, mat_grads, mat_mbufs = [], [], []
-        for p, g, mbuf in zip(g_params, g_grads, g_momentum_buffers):
+        vec_params, vec_grads, vec_mbufs, vec_sr = [], [], [], []
+        mat_params, mat_grads, mat_mbufs, mat_sr = [], [], [], []
+        for p, g, mbuf, sn in zip(g_params, g_grads, g_momentum_buffers, g_sr_noise):
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if is_vector:
                 vec_params.append(p)
                 vec_grads.append(g)
                 vec_mbufs.append(mbuf)
+                vec_sr.append(sn)
             else:
                 mat_params.append(p)
                 mat_grads.append(g)
                 mat_mbufs.append(mbuf)
+                mat_sr.append(sn)
 
         # Matrix path
         if mat_params:
@@ -137,6 +146,7 @@ def _foreach_step(
                 self, mat_params, group, mat_updates, lr,
                 wd_scaler=mat_wd_scalers,
                 anchors=group_anchors if cwd != 0.0 else None,
+                random_int_tensors=mat_sr,
             )
 
         # Vector path
@@ -153,6 +163,7 @@ def _foreach_step(
                 wd_target=vec_wd_targets,
                 cwd_target=vec_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
+                random_int_tensors=vec_sr,
             )
 
 
@@ -361,15 +372,16 @@ def _foreach_step_vector(
     return updates, wd_targets, cwd_targets
 
 
-def _group_by_device_dtype(params, grads, momentum_buffers, state_steps):
+def _group_by_device_dtype(params, grads, momentum_buffers, state_steps, sr_noise=None):
     """Groups tensors by (device, dtype) for foreach operations."""
     groups: dict = {}
     for i in range(len(params)):
         key = (params[i].device, params[i].dtype)
         if key not in groups:
-            groups[key] = [[], [], [], []]
+            groups[key] = [[], [], [], [], []]
         groups[key][0].append(params[i])
         groups[key][1].append(grads[i])
         groups[key][2].append(momentum_buffers[i])
         groups[key][3].append(state_steps[i])
+        groups[key][4].append(sr_noise[i] if sr_noise is not None else None)
     return groups

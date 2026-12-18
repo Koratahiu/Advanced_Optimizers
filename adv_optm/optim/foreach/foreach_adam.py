@@ -6,7 +6,7 @@ from ...util.scaled_optm import scale_eps
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars
 
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
-from ...util.foreach.fh_param_update import foreach_apply_parameter_update
+from ...util.foreach.fh_param_update import foreach_apply_parameter_update, foreach_precompute_sr_noise
 from ...util.foreach.fh_update_util import _foreach_get_fisher_wd_scaler
 from ...util.foreach.triton import triton_foreach_atan2_
 
@@ -66,6 +66,12 @@ def foreach_step(self, group: dict) -> None:
         eps_groups[key].append(adaptive_eps[i])
 
     lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
+
+    # Pre-generate stochastic-rounding noise OUTSIDE the compiled region
+    # (Generator ops are not fullgraph-compile friendly), in param order so
+    # RNG consumption matches the non-foreach reference.
+    sr_noise = foreach_precompute_sr_noise(self, params)
+
     if group.get('compiled_optimizer', False):
         self._compiled_foreach_step = torch.compile(
             _foreach_step,
@@ -76,11 +82,11 @@ def foreach_step(self, group: dict) -> None:
     else:
         foreach_step_fn = _foreach_step
 
-    foreach_step_fn(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchors, anchor_groups, eps_groups, lr, adaptive_eps)
+    foreach_step_fn(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchors, anchor_groups, eps_groups, lr, adaptive_eps, sr_noise)
 
 
 @torch.no_grad()
-def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchors, anchor_groups, eps_groups, lr, adaptive_eps) -> None:
+def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchors, anchor_groups, eps_groups, lr, adaptive_eps, sr_noise=None) -> None:
     beta1, beta2 = group['betas']
     use_atan2 = group['use_atan2']
     nesterov = group.get('nesterov', False)
@@ -95,9 +101,9 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     # Group tensors by (device, dtype) for foreach ops
-    grouped = _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps)
+    grouped = _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps, sr_noise)
 
-    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
+    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_sr_noise) in grouped.values():
         if len(g_params) == 0:
             continue
 
@@ -171,15 +177,16 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             self, g_params, group, updates, lr,
             wd_scaler=wd_scalers,
             anchors=group_anchors if cwd != 0.0 else None,
+            random_int_tensors=g_sr_noise,
         )
 
-def _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps):
+def _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps, sr_noise=None):
     """Groups tensors by (device, dtype) for foreach operations."""
     groups: dict = {}
     for i in range(len(params)):
         key = (params[i].device, params[i].dtype)
         if key not in groups:
-            groups[key] = [[], [], [], [], []]
+            groups[key] = [[], [], [], [], [], []]
         groups[key][0].append(params[i])
         groups[key][1].append(grads[i])
         if exp_avgs:
@@ -188,4 +195,5 @@ def _group_by_device_dtype(params, grads, exp_avgs, exp_avg_sqs, state_steps):
             groups[key][2].append(None)
         groups[key][3].append(exp_avg_sqs[i])
         groups[key][4].append(state_steps[i])
+        groups[key][5].append(sr_noise[i] if sr_noise is not None else None)
     return groups

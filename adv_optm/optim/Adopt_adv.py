@@ -175,12 +175,6 @@ class Adopt_adv(torch.optim.Optimizer):
                 _foreach_unsupported.append("kourkoutas_beta")
             if centered_wd != 0.0 and centered_wd_mode != 'full':
                 _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
-            if stochastic_rounding and compiled_optimizer:
-                # The foreach step never pre-generates the SR random int
-                # tensors (and copy_stochastic_ is not fullgraph-compile
-                # friendly), so bf16 params would silently diverge from the
-                # reference. Fail loudly instead.
-                _foreach_unsupported.append("stochastic_rounding (compiled_optimizer)")
             if _foreach_unsupported:
                 raise ValueError(
                     f"foreach=True does not support the following features: {', '.join(_foreach_unsupported)}. "
