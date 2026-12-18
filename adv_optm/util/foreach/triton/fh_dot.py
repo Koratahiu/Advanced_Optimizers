@@ -13,11 +13,11 @@ Supported:
         in fp32, matching torch's CUDA dot behavior (see AGENTS.md -- Triton does
         not auto-promote low-precision elementwise math)
       - fp64 accumulates in fp64
-  * foreach fusion: pairs that share shape/strides/dtype/device are dotted with a
-    single kernel launch via device-side pointer tables (like ``torch._foreach_*``).
-  * heterogeneous shapes: pairs whose lengths/strides differ fuse into one grouped
-    persistent launch per (dtype, device) (device-side size/stride tables + pointer
-    tables; see ``fh_grouped`` and the Triton grouped-GEMM tutorial).
+  * foreach fusion: every list -- same length or not -- is dotted with grouped
+    persistent launches, one per (dtype, device) bucket, via device-side size/stride
+    tables + pointer tables (like ``torch._foreach_*``; see ``fh_grouped`` and the
+    Triton grouped-GEMM tutorial). Single-element lists use the dedicated
+    single-pair kernel.
 
 Fallbacks (no error, ``torch.dot`` is used instead):
   * CPU tensors, complex / int / bool dtypes
@@ -72,32 +72,6 @@ def _dot_kernel(
         acc += x.to(ACC) * y.to(ACC)
     r = tl.sum(acc, axis=0)
     tl.store(out_ptr, r.to(out_ptr.dtype.element_ty))
-
-
-@triton.jit
-def _dot_fused_kernel(
-    x_table, y_table, out_ptr,
-    n, stride_x, stride_y,
-    DTYPE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ACC: tl.constexpr,
-):
-    """Same as _dot_kernel but fused over a list of same-shape pairs (pointer tables,
-    one launch). Pair t's scalar is written at out_ptr + t."""
-    t = tl.program_id(0)
-    x_ptr = tl.load(x_table + t).to(tl.pointer_type(DTYPE))
-    y_ptr = tl.load(y_table + t).to(tl.pointer_type(DTYPE))
-
-    offs = tl.arange(0, BLOCK)
-    acc = tl.zeros((BLOCK,), dtype=ACC)
-    for off in range(0, n, BLOCK):
-        o = off + offs
-        m = o < n
-        x = tl.load(x_ptr + o * stride_x, mask=m, other=0.0)
-        y = tl.load(y_ptr + o * stride_y, mask=m, other=0.0)
-        acc += x.to(ACC) * y.to(ACC)  # fp32 (or fp64) products/accumulation
-    r = tl.sum(acc, axis=0)
-    tl.store(out_ptr + t, r.to(out_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -232,12 +206,10 @@ def triton_foreach_dot(
     """
     ``torch._foreach_dot``-style list API (which does not exist in torch).
 
-    Pairs sharing shape/strides/dtype/device are grouped; each group with >1 member is
-    dotted with a single fused kernel launch (device-side pointer tables). When the
-    valid pairs span multiple distinct lengths/strides, they instead fuse into one
-    grouped persistent launch per (dtype, device) (heterogeneous-shape support; see
-    ``fh_grouped``). Groups of one, and pairs Triton cannot handle, fall back to
-    ``torch.dot``.
+    All valid pairs fuse into grouped persistent launches -- one per (dtype, device)
+    bucket -- regardless of whether their lengths/strides match (heterogeneous-shape
+    support; see ``fh_grouped``). Single-element lists (and single-member buckets)
+    route to ``triton_dot``; pairs Triton cannot handle fall back to ``torch.dot``.
     """
     if not x_list:
         return []
@@ -245,70 +217,26 @@ def triton_foreach_dot(
         raise RuntimeError(
             f"triton_foreach_dot: list lengths differ ({len(x_list)} vs {len(y_list)})"
         )
+    if len(x_list) == 1:
+        # single tensor: original single-pair fn (routes to torch.dot itself)
+        return [triton_dot(x_list[0], y_list[0])]
 
     results: list[torch.Tensor] = [None] * len(x_list)
 
-    # group pairs by (shape, strides, dtype, device)
-    def key(i: int):
-        x, y = x_list[i], y_list[i]
-        return (tuple(x.shape), x.stride(), tuple(y.shape), y.stride(),
-                x.dtype, x.device)
-
-    groups: dict = {}
+    buckets: dict = {}
     for i, (x, y) in enumerate(zip(x_list, y_list)):
         if not _dot_ok(x, y):
             results[i] = torch.dot(x, y)  # surfaces shape/device errors like torch
             continue
-        groups.setdefault(key(i), []).append(i)
+        buckets.setdefault((x.dtype, x.device), []).append(i)
 
-    if len(groups) > 1:
-        # ---- heterogeneous shapes: grouped persistent launches ------------------
-        buckets: dict = {}
-        for k, members in groups.items():
-            buckets.setdefault((k[-2], k[-1]), []).extend(members)
-        for (_, _), members in buckets.items():
-            if len(members) == 1:
-                i = members[0]
-                out = torch.empty((), device=x_list[i].device, dtype=x_list[i].dtype)
-                _launch(x_list[i], y_list[i], out)
-                results[i] = out
-                continue
-            outs = _grouped_dot([x_list[i] for i in members],
-                                [y_list[i] for i in members])
-            for j, i in enumerate(members):
-                results[i] = outs[j]
-        return results
-
-    for k, members in groups.items():
-        i0 = members[0]
-        x0, y0 = x_list[i0], y_list[i0]
-        n = x0.shape[0]
-        dtype = x0.dtype
-        device = x0.device
-
+    for members in buckets.values():
         if len(members) == 1:
-            out = torch.empty((), device=device, dtype=dtype)
-            _launch(x0, y0, out)
-            results[i0] = out
+            i = members[0]
+            results[i] = triton_dot(x_list[i], y_list[i])
             continue
-
-        # fused multi-pair launch via device pointer tables
-        # One scalar per pair; each pair's result is a slice of one flat buffer at
-        # offset t, so only the input pointers need device tables.
-        m = len(members)
-        flat_buf = torch.empty(m, device=device, dtype=dtype)
-        x_table = _get_x_table([x_list[i].data_ptr() for i in members], device, dtype)
-        y_table = _get_x_table([y_list[i].data_ptr() for i in members], device, dtype)
-        tl_dtype = _TL_DTYPE[dtype]
-
-        BLOCK, num_warps = _dot_blocks(n)
-        _dot_fused_kernel[(m,)](
-            x_table, y_table, flat_buf, n,
-            x0.stride(0), y0.stride(0),
-            DTYPE=tl_dtype, BLOCK=BLOCK, ACC=_acc_dtype(dtype), num_warps=num_warps,
-        )
-
-        for t_i, i in enumerate(members):
-            results[i] = flat_buf[t_i:t_i + 1].view(())
-
+        outs = _grouped_dot([x_list[i] for i in members],
+                            [y_list[i] for i in members])
+        for j, i in enumerate(members):
+            results[i] = outs[j]
     return results

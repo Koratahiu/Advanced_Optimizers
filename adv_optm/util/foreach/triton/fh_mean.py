@@ -13,12 +13,13 @@ Supported:
   * ``keepdim=True`` / ``keepdim=False`` (with ``dim=None`` the scalar mean is reshaped
     to all-ones shape, mirroring ``torch.mean``)
   * ``dtype=`` output-cast argument (like ``torch.mean``)
-  * foreach fusion: tensors in a list that share shape/dtype/strides are reduced with a
-    single kernel launch via a device-side pointer table. Global means of *different*
-    sized tensors fuse into one launch too (device-side numel table + chunked two-pass
-    reduction). Int-dim means of *differently shaped* tensors also fuse into one
-    grouped persistent launch per (dtype, device) (device-side size tables + pointer
-    tables; see ``fh_grouped`` and the Triton grouped-GEMM tutorial).
+  * foreach fusion: every list is reduced with fused launches regardless of shapes.
+    Global means (``dim=None``) of differently sized tensors fuse into two launches
+    (device-side numel table + chunked two-pass reduction); int-dim means fuse into
+    grouped persistent launches -- one per (dtype, device) bucket split into at most
+    two launches (row class + col class) -- via device-side size tables + pointer
+    tables (see ``fh_grouped`` and the Triton grouped-GEMM tutorial). Single-element
+    lists use the dedicated single-tensor kernels.
 
 Fallbacks (no error, torch is used instead):
   * CPU tensors, non-contiguous tensors, complex / int / bool dtypes
@@ -108,65 +109,6 @@ def _mean_col_kernel(
     r = acc / dim_size
     tl.store(out_ptr + o.to(tl.int64) * inner_size + offs_i,
              r.to(out_ptr.dtype.element_ty), mask=mask_i)
-
-
-@triton.jit
-def _mean_row_fused_kernel(
-    x_table, out_ptr,
-    rows, dim_size, flat_numel,
-    DTYPE: tl.constexpr,
-    BLOCK: tl.constexpr,
-    ACC: tl.constexpr,
-):
-    """Row reduction fused over a list of same-shape tensors (pointer table, one launch).
-    Outputs are slices of one flat buffer at offset t * flat_numel."""
-    pid = tl.program_id(0)
-    t = pid // rows
-    row = pid - t * rows
-    x_ptr = tl.load(x_table + t).to(tl.pointer_type(DTYPE))
-    base = x_ptr + row.to(tl.int64) * dim_size
-    acc = tl.zeros((BLOCK,), dtype=ACC)
-    for off in range(0, dim_size, BLOCK):
-        offs = off + tl.arange(0, BLOCK)
-        m = offs < dim_size
-        x = tl.load(base + offs, mask=m, other=0.0)
-        acc += x.to(ACC)
-    r = tl.sum(acc, axis=0) / dim_size
-    tl.store(out_ptr + t.to(tl.int64) * flat_numel + row.to(tl.int64),
-             r.to(out_ptr.dtype.element_ty))
-
-
-@triton.jit
-def _mean_col_fused_kernel(
-    x_table, out_ptr,
-    rows, dim_size, inner_size, flat_numel,
-    DTYPE: tl.constexpr,
-    BLOCK_I: tl.constexpr,
-    ACC: tl.constexpr,
-):
-    """Column reduction fused over a list of same-shape tensors (pointer table, one launch).
-    Outputs are slices of one flat buffer at offset t * flat_numel."""
-    pid = tl.program_id(0)
-    num_ib = tl.cdiv(inner_size, BLOCK_I)
-    tiles_per_t = rows * num_ib
-    t = pid // tiles_per_t
-    tile = pid - t * tiles_per_t
-    o = tile // num_ib
-    ib = tile - o * num_ib
-
-    x_ptr = tl.load(x_table + t).to(tl.pointer_type(DTYPE))
-    out_base = out_ptr + t.to(tl.int64) * flat_numel
-
-    offs_i = ib * BLOCK_I + tl.arange(0, BLOCK_I)
-    mask_i = offs_i < inner_size
-    base = x_ptr + o.to(tl.int64) * (dim_size * inner_size) + offs_i
-    acc = tl.zeros((BLOCK_I,), dtype=ACC)
-    for d in range(0, dim_size):
-        x = tl.load(base + d * inner_size, mask=mask_i, other=0.0)
-        acc += x.to(ACC)
-    r = acc / dim_size
-    tl.store(out_base + o.to(tl.int64) * inner_size + offs_i,
-             r.to(out_base.dtype.element_ty), mask=mask_i)
 
 
 @triton.jit
@@ -482,8 +424,6 @@ def triton_vector_mean(
             # torch semantics: keepdim with dim=None reshapes the scalar to all-ones shape
             out = out.view(*([1] * x.dim()))
         return out
-        out_dtype = dtype if dtype is not None else x.dtype
-        return _launch_full([x], out_dtype)[0]
 
     if isinstance(dim, (tuple, list)) or x.dim() == 0:
         return torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)
@@ -506,31 +446,39 @@ def triton_foreach_mean(
     """
     ``torch._foreach_mean``-style list API with optional ``dim`` / ``keepdim`` / ``dtype``.
 
-    Tensors sharing shape/dtype/device/strides are grouped; each group with >1 member is
-    reduced with a single fused kernel launch (device-side pointer table). For ``dim=None``
-    tensors of differing sizes also fuse into one launch (device-side numel table +
-    chunked two-pass reduction). When the valid int-dim tensors span multiple distinct
-    shapes, they instead fuse into one grouped persistent launch per (dtype, device)
-    (heterogeneous-shape support; see ``fh_grouped``). Groups of one, and tensors
-    Triton cannot handle, fall back to ``torch.mean``.
+    All valid tensors fuse into grouped persistent launches -- one per (dtype, device)
+    bucket, split into at most two launches (row class + col class) -- regardless of
+    whether their shapes match (heterogeneous-shape support; see ``fh_grouped``).
+    Global means (``dim=None``) of differently sized tensors fuse into two launches
+    via the numel-table kernels. Single-element lists (and single-member buckets)
+    route to ``triton_vector_mean``; tensors Triton cannot handle fall back to
+    ``torch.mean``.
     """
     if not tensors:
         return []
+    if len(tensors) == 1:
+        # single tensor: original fn (routes to torch.mean itself)
+        return [triton_vector_mean(tensors[0], dim=dim, keepdim=keepdim, dtype=dtype)]
 
     if isinstance(dim, (tuple, list)) or any(not _supported(t, dtype) for t in tensors):
         return [torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype) for t in tensors]
 
+    results: list[torch.Tensor] = [None] * len(tensors)
+
     if dim is None:
+        # global mean: numel-table path handles differing shapes/sizes natively
         if any(t.dim() == 0 or t.numel() == 0 for t in tensors):
             return [torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype) for t in tensors]
-        out_dtype = dtype if dtype is not None else tensors[0].dtype
-        # group by (dtype, device): the full-mean kernels take per-tensor numels, so
-        # differing shapes/sizes are fine within a group
-        groups: dict[tuple, list[int]] = {}
+        groups: dict = {}
         for i, t in enumerate(tensors):
             groups.setdefault((t.dtype, t.device), []).append(i)
-        results: list[torch.Tensor] = [None] * len(tensors)
-        for (_, _), members in groups.items():
+        for members in groups.values():
+            if len(members) == 1:
+                i = members[0]
+                results[i] = triton_vector_mean(tensors[i], dim=None,
+                                                keepdim=keepdim, dtype=dtype)
+                continue
+            out_dtype = dtype if dtype is not None else tensors[members[0]].dtype
             rs = _launch_full([tensors[i] for i in members], out_dtype)
             for j, i in enumerate(members):
                 r = rs[j]
@@ -539,109 +487,25 @@ def triton_foreach_mean(
                 results[i] = r
         return results
 
-    # group by (shape, dtype, device, contiguity, triton_ok)
-    def key(t: torch.Tensor):
-        return (tuple(t.shape), t.dtype, t.device, t.is_contiguous(), _triton_ok(t))
-
-    groups = {}
+    buckets: dict = {}
     for i, t in enumerate(tensors):
-        groups.setdefault(key(t), []).append(i)
-
-    results = [None] * len(tensors)
-    out_dtype0 = dtype if dtype is not None else None
-
-    if len(groups) > 1:
-        # ---- heterogeneous shapes: grouped persistent launches ------------------
-        buckets: dict = {}
-        for k, members in groups.items():
-            _, dtype_, device, contiguous, triton_ok = k
-            if not triton_ok:
-                for i in members:
-                    results[i] = torch.mean(tensors[i], dim=dim, keepdim=keepdim, dtype=dtype)
-                continue
-            buckets.setdefault((dtype_, device), []).extend(members)
-
-        for (_, _), members in buckets.items():
-            dtype_ = tensors[members[0]].dtype
-            out_dtype = out_dtype0 if out_dtype0 is not None else dtype_
-            # per-member validity (0-dim / empty reductions fall back to torch)
-            ok_members = []
-            for i in members:
-                t = tensors[i]
-                if t.dim() == 0:
-                    results[i] = torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype)
-                    continue
-                _, dim_size, inner_size = _resolve_dim(t, dim)
-                if dim_size == 0 or inner_size == 0:
-                    results[i] = torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype)
-                else:
-                    ok_members.append(i)
-            if not ok_members:
-                continue
-            if len(ok_members) == 1:
-                i = ok_members[0]
-                t = tensors[i]
-                d, dim_size, inner_size = _resolve_dim(t, dim)
-                r = _launch(t, d, dim_size, inner_size, _out_shape(t, d), out_dtype)
-                results[i] = r if keepdim else r.squeeze(d)
-                continue
-            for i, r in _grouped_mean(tensors, ok_members, dim, out_dtype, keepdim).items():
-                results[i] = r
-        return results
-
-    for k, members in groups.items():
-        _, dtype_, device, contiguous, triton_ok = k
-        x0 = tensors[members[0]]
-        out_dtype = out_dtype0 if out_dtype0 is not None else dtype_
-
-        if not triton_ok or x0.dim() == 0:
-            for i in members:
-                results[i] = torch.mean(tensors[i], dim=dim, keepdim=keepdim, dtype=dtype)
+        if t.dim() == 0:
+            results[i] = torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype)
             continue
-
-        d, dim_size, inner_size = _resolve_dim(x0, dim)
-        out_shape = _out_shape(x0, d)
-
+        # raises IndexError like torch.mean for out-of-range dims
+        _, dim_size, inner_size = _resolve_dim(t, dim)
         if dim_size == 0 or inner_size == 0:
-            for i in members:
-                results[i] = torch.mean(tensors[i], dim=dim, keepdim=keepdim, dtype=dtype)
+            results[i] = torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype)
             continue
+        buckets.setdefault((t.dtype, t.device), []).append(i)
 
-        outer = x0.numel() // (dim_size * inner_size)
-
+    for members in buckets.values():
         if len(members) == 1:
-            r = _launch(x0, d, dim_size, inner_size, out_shape, out_dtype)
-            results[members[0]] = r if keepdim else r.squeeze(d)
+            i = members[0]
+            results[i] = triton_vector_mean(tensors[i], dim=dim,
+                                            keepdim=keepdim, dtype=dtype)
             continue
-
-        # fused multi-tensor launch via device pointer table
-        # One flat output buffer; each member's result is a contiguous slice at
-        # offset t * flat_numel, so only the input pointers need a device table.
-        flat_numel = outer * inner_size
-        n = len(members)
-        flat_buf = torch.empty(n * flat_numel, device=device, dtype=out_dtype)
-        x_table = _get_x_table([tensors[i].data_ptr() for i in members], device, dtype_)
-        tl_dtype = _TL_DTYPE[dtype_]
-        acc = _acc_dtype(dtype_, out_dtype)
-        out_base = flat_buf  # kernel writes via out_ptr + t * flat_numel + ...
-
-        if inner_size == 1:
-            BLOCK = min(1024, triton.next_power_of_2(dim_size))
-            num_warps = 8 if BLOCK >= 1024 else 4
-            _mean_row_fused_kernel[(n * outer,)](
-                x_table, out_base, outer, dim_size, flat_numel,
-                DTYPE=tl_dtype, BLOCK=BLOCK, ACC=acc, num_warps=num_warps,
-            )
-        else:
-            BLOCK_I = min(1024, triton.next_power_of_2(inner_size))
-            num_warps = 8 if BLOCK_I >= 1024 else 4
-            _mean_col_fused_kernel[(n * outer * triton.cdiv(inner_size, BLOCK_I),)](
-                x_table, out_base, outer, dim_size, inner_size, flat_numel,
-                DTYPE=tl_dtype, BLOCK_I=BLOCK_I, ACC=acc, num_warps=num_warps,
-            )
-
-        for t_i, i in enumerate(members):
-            o = flat_buf[t_i * flat_numel:(t_i + 1) * flat_numel].view(out_shape)
-            results[i] = o if keepdim else o.squeeze(d)
-
+        out_dtype = dtype if dtype is not None else tensors[members[0]].dtype
+        for i, r in _grouped_mean(tensors, members, dim, out_dtype, keepdim).items():
+            results[i] = r
     return results

@@ -81,10 +81,10 @@ def _foreach_per_row_ortho_project_matrix(
     (mirrors adv_optm.util.OrthoGrad.per_row_ortho_project).
 
     All reductions use the fused Triton foreach kernels (triton_foreach_norm /
-    triton_foreach_sum, which group equal-shape tensors into single launches)
-    and everything else uses torch._foreach ops. The per-row norm lower bound
-    1/sqrt(width) differs across tensors, so it is passed as a per-tensor
-    scalar list to torch._foreach_clamp_min_.
+    triton_foreach_sum, which fuse arbitrarily-shaped tensors into grouped
+    persistent launches) and everything else uses torch._foreach ops. The per-row
+    norm lower bound 1/sqrt(width) differs across tensors, so it is passed as a
+    per-tensor scalar list to torch._foreach_clamp_min_.
     """
     # Magnitude Preservation (per row): capture pre-projection norms first
     norm_lb = [1.0 / math.sqrt(g.shape[1]) for g in grads_2d]
@@ -214,8 +214,9 @@ def foreach_flattened_ortho_project(
         return []
     w = params
     g = grads
-    # Compute dot(w_i, g_i) -- fused foreach dot (one launch per shape/stride/dtype group;
-    # falls back to torch.dot per pair for shapes/dtypes Triton cannot handle)
+    # Compute dot(w_i, g_i) -- fused foreach dot (grouped persistent launches per
+    # dtype/device bucket; falls back to torch.dot per pair for dtypes/devices
+    # Triton cannot handle)
     dots = triton_foreach_dot(
         [w_i.reshape(-1) for w_i in w],
         [g_i.reshape(-1) for g_i in g],

@@ -10,11 +10,11 @@ Supported:
     optimizers) work without materializing a copy
   * fp16 / bf16 / fp32 inputs, fp32 accumulation: operands are cast to fp32 before the
     product, matching torch's CUDA gemv behavior (see AGENTS.md)
-  * foreach fusion: pairs that share shape/strides/dtype/device are multiplied with a
-    single kernel launch via device-side pointer tables (like ``torch._foreach_*``).
-  * heterogeneous shapes: lists whose pairs differ in shape/strides fuse into one
-    grouped persistent launch per (dtype, device) (device-side size/stride tables +
-    pointer tables; see ``fh_grouped`` and the Triton grouped-GEMM tutorial).
+  * foreach fusion: every list -- same-shape or not -- is multiplied with grouped
+    persistent launches, one per (dtype, device) bucket, via device-side size/stride
+    tables + pointer tables (like ``torch._foreach_*``; see ``fh_grouped`` and the
+    Triton grouped-GEMM tutorial). Single-element lists use the dedicated
+    single-pair kernel.
 
 Fallbacks (no error, ``torch.mv`` is used instead):
   * CPU tensors, fp64, complex / int / bool dtypes
@@ -77,43 +77,6 @@ def _mv_kernel(
         acc += tl.sum(a.to(tl.float32) * bv.to(tl.float32), axis=1)
 
     tl.store(c_ptr + offs_m, acc.to(c_ptr.dtype.element_ty), mask=mask_m)
-
-
-@triton.jit
-def _mv_fused_kernel(
-    a_table, v_table, c_ptr,
-    M, K, flat_numel,
-    stride_am, stride_ak,
-    stride_v,
-    DTYPE: tl.constexpr,
-    BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-    """Same as _mv_kernel but fused over a list of same-shape pairs (pointer tables,
-    one launch). Outputs are slices of one flat buffer at offset t * flat_numel."""
-    pid = tl.program_id(0)
-    num_mb = tl.cdiv(M, BLOCK_M)
-    t = pid // num_mb
-    mi = pid - t * num_mb
-
-    a_ptr = tl.load(a_table + t).to(tl.pointer_type(DTYPE))
-    v_ptr = tl.load(v_table + t).to(tl.pointer_type(DTYPE))
-    out_base = c_ptr + t.to(tl.int64) * flat_numel
-
-    offs_m = mi * BLOCK_M + tl.arange(0, BLOCK_M)
-    mask_m = offs_m < M
-    m2 = tl.reshape(offs_m, (BLOCK_M, 1))
-    mask_m2 = m2 < M  # rank-2 row mask: keep every &-operand at the same rank
-
-    acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
-    for k in range(0, K, BLOCK_K):
-        offs_k = k + tl.arange(0, BLOCK_K)
-        ka = tl.reshape(offs_k, (1, BLOCK_K))
-        a = tl.load(a_ptr + m2 * stride_am + ka * stride_ak,
-                    mask=mask_m2 & tl.reshape(offs_k < K, (1, BLOCK_K)), other=0.0)
-        bv = tl.load(v_ptr + offs_k * stride_v, mask=offs_k < K, other=0.0)
-        acc += tl.sum(a.to(tl.float32) * bv.to(tl.float32), axis=1)  # fp32 products/accumulation
-
-    tl.store(out_base + offs_m, acc.to(out_base.dtype.element_ty), mask=mask_m)
 
 
 @triton.jit
@@ -265,12 +228,10 @@ def triton_foreach_mv(
     """
     ``torch._foreach_mv``-style list API (which does not exist in torch).
 
-    Pairs sharing shape/strides/dtype/device are grouped; each group with >1 member is
-    multiplied with a single fused kernel launch (device-side pointer tables). When the
-    valid pairs span multiple distinct shapes/strides, they instead fuse into one
-    grouped persistent launch per (dtype, device) (heterogeneous-shape support; see
-    ``fh_grouped``). Groups of one, and pairs Triton cannot handle, fall back to
-    ``torch.mv``.
+    All valid pairs fuse into grouped persistent launches -- one per (dtype, device)
+    bucket -- regardless of whether their shapes/strides match (heterogeneous-shape
+    support; see ``fh_grouped``). Single-element lists (and single-member buckets)
+    route to ``triton_mv``; pairs Triton cannot handle fall back to ``torch.mv``.
     """
     if not a_list:
         return []
@@ -278,72 +239,26 @@ def triton_foreach_mv(
         raise RuntimeError(
             f"triton_foreach_mv: list lengths differ ({len(a_list)} vs {len(v_list)})"
         )
+    if len(a_list) == 1:
+        # single tensor: original single-pair fn (routes to torch.mv itself)
+        return [triton_mv(a_list[0], v_list[0])]
 
     results: list[torch.Tensor] = [None] * len(a_list)
 
-    # ---- group pairs by (shape, strides, dtype, device) ----------------------
-    def key(i: int):
-        a, v = a_list[i], v_list[i]
-        return (tuple(a.shape), a.stride(), tuple(v.shape), v.stride(),
-                a.dtype, a.device)
-
-    groups: dict = {}
+    buckets: dict = {}
     for i, (a, v) in enumerate(zip(a_list, v_list)):
         if not _mv_ok(a, v):
             results[i] = torch.mv(a, v)  # surfaces shape/device errors like torch
             continue
-        groups.setdefault(key(i), []).append(i)
+        buckets.setdefault((a.dtype, a.device), []).append(i)
 
-    if len(groups) > 1:
-        # ---- heterogeneous shapes: grouped persistent launches ------------------
-        buckets: dict = {}
-        for k, members in groups.items():
-            buckets.setdefault((k[-2], k[-1]), []).extend(members)
-        for (_, _), members in buckets.items():
-            if len(members) == 1:
-                i = members[0]
-                a, v = a_list[i], v_list[i]
-                c = torch.empty(a.shape[0], device=a.device, dtype=a.dtype)
-                _launch(a, v, c)
-                results[i] = c
-                continue
-            outs = _grouped_mv([a_list[i] for i in members],
-                               [v_list[i] for i in members])
-            for j, i in enumerate(members):
-                results[i] = outs[j]
-        return results
-
-    for k, members in groups.items():
-        i0 = members[0]
-        a0, v0 = a_list[i0], v_list[i0]
-        M, K = a0.shape
-        dtype = a0.dtype
-        device = a0.device
-
+    for members in buckets.values():
         if len(members) == 1:
-            c = torch.empty(M, device=device, dtype=dtype)
-            _launch(a0, v0, c)
-            results[i0] = c
+            i = members[0]
+            results[i] = triton_mv(a_list[i], v_list[i])
             continue
-
-        # ---- fused multi-pair launch via device pointer tables ---------------
-        # One flat output buffer; each pair's result is a contiguous slice at
-        # offset t * M, so only the input pointers need device tables.
-        n = len(members)
-        flat_buf = torch.empty(n * M, device=device, dtype=dtype)
-        a_table = _get_x_table([a_list[i].data_ptr() for i in members], device, dtype)
-        v_table = _get_x_table([v_list[i].data_ptr() for i in members], device, dtype)
-        tl_dtype = _MV_TL_DTYPES[dtype]
-
-        bm, bk = _mv_blocks(M, K)
-        _mv_fused_kernel[(n * triton.cdiv(M, bm),)](
-            a_table, v_table, flat_buf, M, K, M,
-            a0.stride(0), a0.stride(1),
-            v0.stride(0),
-            DTYPE=tl_dtype, BLOCK_M=bm, BLOCK_K=bk, num_warps=4,
-        )
-
-        for t_i, i in enumerate(members):
-            results[i] = flat_buf[t_i * M:(t_i + 1) * M]
-
+        outs = _grouped_mv([a_list[i] for i in members],
+                           [v_list[i] for i in members])
+        for j, i in enumerate(members):
+            results[i] = outs[j]
     return results

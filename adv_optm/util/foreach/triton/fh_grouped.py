@@ -1,18 +1,19 @@
 """Shared helpers for the grouped (heterogeneous-shape) persistent Triton kernels.
 
-The ``triton_foreach_*`` entry points fuse same-shape tensors with one launch via
-device-side pointer tables. When a list contains tensors of *different* shapes, the
-kernels in this package additionally offer a grouped persistent-kernel path, modeled on
-the Triton grouped-GEMM tutorial
+The ``triton_foreach_*`` entry points fuse every list -- same-shape or not -- with
+grouped persistent launches, modeled on the Triton grouped-GEMM tutorial
 (https://triton-lang.org/main/getting-started/tutorials/08-grouped-gemm.html):
 
   * a fixed number of CTAs (``num_sms(device)``) is launched;
-  * per-group sizes / strides live in a device-side int64 metadata table
+  * per-group sizes / strides live in a device-side int32 metadata table
     (``_get_meta_table``), next to the pointer tables (``_get_x_table``);
   * each CTA walks the group list on device, computes ``num_tiles`` from the loaded
     metadata, and picks up tiles striding by ``NUM_SM`` -- so shapes may differ freely
     between groups while the tile sizes stay ``tl.constexpr`` (chosen from the max
-    dimension across the group; per-group masks handle ragged edges).
+    dimension across the bucket; per-group masks handle ragged edges).
+
+Single-element lists (and single-member buckets) route to the dedicated
+single-tensor kernels instead of paying the persistent-scan overhead.
 
 These helpers are internal; the public surface stays the ``triton_foreach_*`` APIs.
 """
