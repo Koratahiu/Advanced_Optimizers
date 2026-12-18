@@ -35,6 +35,7 @@ def foreach_step(self, group: dict) -> None:
     momentum_buffers = []
     state_steps = []
     anchors = []
+    cwd = group.get('centered_wd', 0.0)
 
     for p in params:
         state = self.state[p]
@@ -43,19 +44,20 @@ def foreach_step(self, group: dict) -> None:
         state['step'] += 1
         state_steps.append(torch.tensor(state['step']))
 
-        # Collect anchor for centered_wd (full mode only in foreach)
-        cwd = group.get('centered_wd', 0.0)
-        if cwd != 0.0 and 'anchor_data' in state:
-            anchors.append(state['anchor_data'])
+        # Collect anchor for centered_wd (full mode only in foreach). Keep the
+        # list aligned with params: None for params without an anchor (e.g.
+        # LoRA/OFT params are exempt from centered wd by _init_anchor); the
+        # grouping loop below must not skip entries or indices misalign.
+        if cwd != 0.0:
+            anchors.append(state['anchor_data'] if 'anchor_data' in state else None)
 
     # Group anchors by (device, dtype, is_vector) to match the matrix/vector
     # parameter grouping used by the step functions.
     anchor_groups: dict = {}
-    cwd = group.get('centered_wd', 0.0)
     for i, p in enumerate(params):
         is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
         key = (p.device, p.dtype, is_vector)
-        if cwd != 0.0 and i < len(anchors):
+        if cwd != 0.0:
             if key not in anchor_groups:
                 anchor_groups[key] = []
             anchor_groups[key].append(anchors[i])
@@ -139,16 +141,17 @@ def _foreach_step(
 
         # Vector path
         if vec_params:
-            vec_updates, vec_wd_targets = _foreach_step_vector(
-                self, vec_params, vec_grads, vec_mbufs, g_steps, group,
-                momentum, normed_mt, nesterov, nesterov_coef,
-                snr_cond, geometric_wd, lr,
-            )
             group_anchors = anchor_groups.get(
                 (vec_params[0].device, vec_params[0].dtype, True), None) if cwd != 0.0 else None
+            vec_updates, vec_wd_targets, vec_cwd_targets = _foreach_step_vector(
+                self, vec_params, vec_grads, vec_mbufs, g_steps, group,
+                momentum, normed_mt, nesterov, nesterov_coef,
+                snr_cond, geometric_wd, lr, anchors=group_anchors,
+            )
             foreach_apply_parameter_update(
                 self, vec_params, group, vec_updates, lr,
                 wd_target=vec_wd_targets,
+                cwd_target=vec_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
             )
 
@@ -281,6 +284,7 @@ def _foreach_step_vector(
     snr_cond,
     geometric_wd,
     lr,
+    anchors=None,
 ):
     """Foreach optimization step for 1D vector parameters."""
     # Apply sign to gradient if normed_momentum
@@ -330,8 +334,20 @@ def _foreach_step_vector(
 
     # Compute geometric_wd target if needed
     wd_targets = None
+    cwd_targets = None
     if geometric_wd and group["weight_decay"] > 0:
         wd_targets = foreach_get_signsgd_wd_target(params, denom=denom)
+        # Mirror SinkSGD_adv: centered wd target from (p - anchor) for vectors
+        cwd = group.get('centered_wd', 0.0)
+        if cwd > 0 and anchors is not None:
+            valid = [(i, params[i] - anchors[i]) for i in range(len(params)) if anchors[i] is not None]
+            if valid:
+                idxs = [i for i, _ in valid]
+                deltas = [d for _, d in valid]
+                sub = foreach_get_signsgd_wd_target(deltas, denom=denom)
+                cwd_targets = [None] * len(params)
+                for j, i in enumerate(idxs):
+                    cwd_targets[i] = sub[j]
 
     if group.get('spectral_normalization', False):
         updates = foreach_max_abs_normalization(updates, lr)
@@ -342,7 +358,7 @@ def _foreach_step_vector(
             scaling = scaling * A
         torch._foreach_mul_(updates, scaling)
 
-    return updates, wd_targets
+    return updates, wd_targets, cwd_targets
 
 
 def _group_by_device_dtype(params, grads, momentum_buffers, state_steps):

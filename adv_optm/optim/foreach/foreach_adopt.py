@@ -23,10 +23,12 @@ def foreach_step(self, group: dict) -> None:
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
+    all_params = params
 
     grads = [p.grad for p in params]
 
     beta1 = group['betas'][0]
+    cwd = group.get('centered_wd', 0.0)
     exp_avgs = []
     exp_avg_sqs = []
     state_steps = []
@@ -41,26 +43,42 @@ def foreach_step(self, group: dict) -> None:
         exp_avg_sqs.append(state['exp_avg_sq'])
         state_steps.append(torch.tensor(state['step']))
 
+        # Collect anchor for centered_wd (full mode only in foreach). Keep the
+        # list aligned with params: None for params without an anchor (e.g.
+        # LoRA/OFT params are exempt from centered wd by _init_anchor).
+        if cwd != 0.0:
+            anchors.append(state['anchor_data'] if 'anchor_data' in state else None)
+
         eps = group['eps']
         adaptive_eps.append(scale_eps(eps, p))
         if state['step'] == 0:
             _foreach_init_vt(state, p.grad)
 
-    # Early return on first step for non-atan2, non-spectral modes
-    # (v is already initialized above; no update needed on step 0)
+    # First-step skip for non-atan2, non-spectral modes (v is already
+    # initialized above; no update needed on step 0). The reference skips
+    # per-parameter, so only params NOT on their first step are processed;
+    # first-step params still get their step incremented below.
     if not self.use_atan2 and not group.get('spectral_normalization', False):
-        if any(s == 0 for s in state_steps):
-            for p in params:
+        keep = [i for i, s in enumerate(state_steps) if s > 0]
+        if not keep:
+            for p in all_params:
                 self.state[p]['step'] += 1
             return
+        if len(keep) < len(params):
+            params = [params[i] for i in keep]
+            grads = [grads[i] for i in keep]
+            exp_avgs = [exp_avgs[i] for i in keep]
+            exp_avg_sqs = [exp_avg_sqs[i] for i in keep]
+            state_steps = [state_steps[i] for i in keep]
+            adaptive_eps = [adaptive_eps[i] for i in keep]
+            anchors = [anchors[i] for i in keep] if anchors else anchors
 
     # Group anchors and adaptive_eps by (device, dtype) to match the parameter grouping
     anchor_groups: dict = {}
     eps_groups: dict = {}
-    cwd = group.get('centered_wd', 0.0)
     for i, p in enumerate(params):
         key = (p.device, p.dtype)
-        if cwd != 0.0 and i < len(anchors):
+        if cwd != 0.0:
             if key not in anchor_groups:
                 anchor_groups[key] = []
             anchor_groups[key].append(anchors[i])
@@ -81,7 +99,7 @@ def foreach_step(self, group: dict) -> None:
 
     foreach_step_fn(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr)
 
-    for p in params:
+    for p in all_params:
         self.state[p]['step'] += 1
 
 @torch.no_grad()
@@ -111,10 +129,12 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         torch._foreach_mul_(g_exp_avg_sqs, beta2)
         torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
 
-        # Compute fisher_wd scaler using the fresh denom (before modifying it)
+        # Compute fisher_wd scaler using the fresh denom (before modifying it).
+        # denom does not carry eps yet here, so pass the adaptive eps list
         wd_scalers = None
         if fisher_wd:
-            wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, group['eps'])
+            eps_for_fisher = None if use_atan2 else eps_groups.get((g_params[0].device, g_params[0].dtype), None)
+            wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, use_atan2, eps_for_fisher)
 
         # Add eps to denom (unless atan2, which is scale-invariant)
         if not use_atan2:

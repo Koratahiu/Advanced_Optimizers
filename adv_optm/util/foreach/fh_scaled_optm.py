@@ -9,7 +9,7 @@ from .triton import triton_foreach_bmm, triton_foreach_mv, triton_foreach_norm, 
 def foreach_scale_update(
     params: list[Tensor] | tuple[Tensor, ...],
     update: list[Tensor] | tuple[Tensor, ...],
-    lr: float,
+    lr: float | Tensor | list | tuple,
     u_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     v_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     target_scale: list | None = None,
@@ -27,33 +27,69 @@ def foreach_scale_update(
     Returns:
         The scaled update tensors.
     """
-    vector_param = []
-    oft_param = []
-    spectral_param = []
-    for p in params:
-        if p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False):
-            vector_param.append(p)
-        elif getattr(p, '_is_oft', False):
-            oft_param.append(p)
-        else:
-            spectral_param.append(p)
+    if not params:
+        return tuple(update)
 
-    # DoRA Magnitude Scales (1D) or 1D Bias/Norm layers
-    if vector_param:
-        return foreach_max_abs_normalization(update, lr=lr)
+    # Classify params by role, keeping per-param indices so each group can be
+    # processed independently and reassembled in the original order. The
+    # reference applies scaling per-parameter; an early return on the first
+    # non-empty bucket would mis-scale the others (e.g. spectral normalization
+    # skipped for matrices when a DoRA scale vector shares the group).
+    vec_idx: list[int] = []
+    oft_idx: list[int] = []
+    spec_idx: list[int] = []
+    for i, p in enumerate(params):
+        if p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False):
+            vec_idx.append(i)
+        elif getattr(p, '_is_oft', False):
+            oft_idx.append(i)
+        else:
+            spec_idx.append(i)
+
+    results = list(update)
+
+    # lr may be a per-parameter list (e.g. bias-corrected step sizes); subset
+    # it to each bucket's indices before use.
+    lr_list = lr if isinstance(lr, (list, tuple)) else None
+
+    # DoRA Magnitude Scales (1D) or 1D Bias/Norm layers: L-inf normalization
+    if vec_idx:
+        vec_lr = [lr_list[i] for i in vec_idx] if lr_list is not None else lr
+        vec_out = foreach_max_abs_normalization([update[i] for i in vec_idx], lr=vec_lr)
+        for j, i in enumerate(vec_idx):
+            results[i] = vec_out[j]
 
     # OFT Block Parameters: shape (k, C(b,2))
     # Direct spectral normalization on the skew-symmetric blocks.
-    if oft_param:
-        return apply_foreach_spectral_riemannian_oft(params, update, u_state=u_state, v_state=v_state, lr=lr)
+    if oft_idx:
+        oft_lr = [lr_list[i] for i in oft_idx] if lr_list is not None else lr
+        oft_out = apply_foreach_spectral_riemannian_oft(
+            [params[i] for i in oft_idx],
+            [update[i] for i in oft_idx],
+            u_state=[u_state[i] for i in oft_idx],
+            v_state=[v_state[i] for i in oft_idx],
+            lr=oft_lr,
+        )
+        for j, i in enumerate(oft_idx):
+            results[i] = oft_out[j]
 
     # LoRA Factors or Full Finetuning weights
     # Scales update to maintain consistent spectral norm across different layer sizes and ranks.
-    if spectral_param:
-        return foreach_spectral_normalization(update, u_state=u_state, v_state=v_state, target_scale=target_scale)
+    if spec_idx:
+        ts = target_scale if isinstance(target_scale, (list, tuple)) else [target_scale] * len(spec_idx)
+        spec_out = foreach_spectral_normalization(
+            [update[i] for i in spec_idx],
+            u_state=[u_state[i] for i in spec_idx],
+            v_state=[v_state[i] for i in spec_idx],
+            target_scale=[ts[i] for i in spec_idx],
+        )
+        for j, i in enumerate(spec_idx):
+            results[i] = spec_out[j]
+
+    return tuple(results)
 
 @torch.no_grad()
-def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr: float) -> tuple[Tensor, ...]:
+def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr: float | Tensor | list | tuple) -> tuple[Tensor, ...]:
     """
     Performs foreach L-infinity (Max Absolute) normalization.
     """
@@ -67,12 +103,14 @@ def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr:
 def _foreach_collect_spectral_vars(
     self,
     params: list[Tensor] | tuple[Tensor, ...],
-    lr: float | Tensor,
+    lr: float | Tensor | list | tuple,
 ) -> tuple[list[Tensor], list[Tensor]]:
     u_states = []
     v_states = []
     spectral_target = []
-    for p in params:
+    # lr may be a per-parameter list (e.g. bias-corrected step sizes)
+    lr_list = lr if isinstance(lr, (list, tuple)) else [lr] * len(params)
+    for p, l in zip(params, lr_list):
         state = self.state[p]
         if 'spectral_u' in state:
             u_states.append(state['spectral_u'])
@@ -80,7 +118,7 @@ def _foreach_collect_spectral_vars(
         d_out = p.shape[0]
         d_in = p.numel() // d_out
         target_scale = 1 if getattr(p, '_is_lora_A', False) else math.sqrt(d_out / d_in)
-        spectral_target.append(lr * target_scale)
+        spectral_target.append(l * target_scale)
     return u_states, v_states, spectral_target
 
 
@@ -170,7 +208,7 @@ def apply_foreach_spectral_riemannian_oft(
     update: list[Tensor] | tuple[Tensor, ...],
     u_state: list[Tensor] | tuple[Tensor, ...],
     v_state: list[Tensor] | tuple[Tensor, ...],
-    lr: float,
+    lr: float | list | tuple,
 ) -> tuple[Tensor, ...]:
     """
     Applies Spectral Normalization directly on the skew-symmetric gradient
@@ -236,9 +274,12 @@ def apply_foreach_spectral_riemannian_oft(
         diff_v2 = torch._foreach_sub(v_raws, v_3d)
         scaled_v = torch._foreach_mul(diff_v2, mask_v)
         v_3d = torch._foreach_add(v_3d, scaled_v)
-        # Write back to global state lists
+        # Write back into the optimizer state tensors in-place so the
+        # power-iteration vectors persist across steps. Rebinding the local
+        # list would discard the update (the state lists are rebuilt from
+        # self.state[p] on every step).
         for idx, i in enumerate(indices):
-            v_state[i] = v_3d[idx].squeeze(-1)
+            v_state[i].copy_(v_3d[idx].squeeze(-1))
 
         # Power Iteration - Update u (Left Singular Vector)
         u_raws_pre = triton_foreach_bmm(G_list, v_3d)
@@ -265,15 +306,19 @@ def apply_foreach_spectral_riemannian_oft(
         # sigma = sum(next_u * u_raw_pre, dim=1) -> shape (batch_size, 1)
         sigma_list = triton_foreach_sum(torch._foreach_mul(u_3d, u_raws_for_sigma), dim=1)
 
-        # Squeeze back to 2D and write to global state lists
+        # Squeeze back to 2D and write into the state tensors in-place
         for idx, i in enumerate(indices):
-            u_state[i] = u_3d[idx].squeeze(-1)
-            v_state[i] = v_3d[idx].squeeze(-1)
+            u_state[i].copy_(u_3d[idx].squeeze(-1))
+            v_state[i].copy_(v_3d[idx].squeeze(-1))
 
         # Scale updates using foreach operations
         # Per-param scale factors (different OFT layers can have different scales)
         per_param_scale_factors = [getattr(p, '_oft_scale_factor', 1.0) for p in g_params]
-        target_scales = [0.5 * sf * lr for sf in per_param_scale_factors]
+        if isinstance(lr, (list, tuple)):
+            g_lrs = [lr[i] for i in indices]
+            target_scales = [0.5 * sf * l for sf, l in zip(per_param_scale_factors, g_lrs)]
+        else:
+            target_scales = [0.5 * sf * lr for sf in per_param_scale_factors]
         spectral_eps = 1.0 / (2.0 * math.sqrt(block_size))
 
         # Create per-tensor epsilons in a single batched allocation

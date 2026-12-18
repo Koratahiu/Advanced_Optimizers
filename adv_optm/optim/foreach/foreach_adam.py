@@ -26,6 +26,7 @@ def foreach_step(self, group: dict) -> None:
     grads = [p.grad for p in params]
 
     beta1 = group['betas'][0]
+    cwd = group.get('centered_wd', 0.0)
     exp_avgs = []
     exp_avg_sqs = []
     state_steps = []
@@ -41,10 +42,12 @@ def foreach_step(self, group: dict) -> None:
         state['step'] += 1
         state_steps.append(torch.tensor(state['step']))
 
-        # Collect anchor for centered_wd (full mode only in foreach)
-        cwd = group.get('centered_wd', 0.0)
-        if cwd != 0.0 and 'anchor_data' in state:
-            anchors.append(state['anchor_data'])
+        # Collect anchor for centered_wd (full mode only in foreach). Keep the
+        # list aligned with params: None for params without an anchor (e.g.
+        # LoRA/OFT params are exempt from centered wd by _init_anchor); the
+        # grouping loop below must not skip entries or indices misalign.
+        if cwd != 0.0:
+            anchors.append(state['anchor_data'] if 'anchor_data' in state else None)
 
         eps = group['eps']
         adaptive_eps.append(scale_eps(eps, p))
@@ -54,7 +57,7 @@ def foreach_step(self, group: dict) -> None:
     eps_groups: dict = {}
     for i, p in enumerate(params):
         key = (p.device, p.dtype)
-        if cwd != 0.0 and i < len(anchors):
+        if cwd != 0.0:
             if key not in anchor_groups:
                 anchor_groups[key] = []
             anchor_groups[key].append(anchors[i])
@@ -98,16 +101,15 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         if len(g_params) == 0:
             continue
 
-        # Bias correction
+        # Bias correction. Per-parameter: state steps can diverge within a
+        # (device, dtype) group when params join the group at different times;
+        # the reference corrects each param by its own step.
         if use_bias_correction:
-            step_tensor = g_steps[0]
-            bc1_scalar = 1.0 - beta1 ** step_tensor
-            sbc2_scalar = (1.0 - beta2 ** step_tensor) ** 0.5
+            sbc2s = [(1.0 - beta2 ** s) ** 0.5 for s in g_steps]
+            step_sizes = [lr / (1.0 - beta1 ** s) for s in g_steps]
         else:
-            bc1_scalar = 1.0
-            sbc2_scalar = 1.0
-
-        step_size = lr / bc1_scalar if use_bias_correction else lr
+            sbc2s = None
+            step_sizes = [lr] * len(g_params)
 
         # Second moment update
         torch._foreach_mul_(g_exp_avg_sqs, beta2)
@@ -119,7 +121,8 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
 
         # Compute denom: sqrt(exp_avg_sq) / sbc2 + eps
         denom = torch._foreach_sqrt(g_exp_avg_sqs)
-        torch._foreach_div_(denom, sbc2_scalar)
+        if sbc2s is not None:
+            torch._foreach_div_(denom, sbc2s)
         if not use_atan2:
             group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             torch._foreach_add_(denom, group_adaptive_eps)
@@ -140,26 +143,32 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
 
         # Spectral normalization via foreach_scale_update
         if group.get('spectral_normalization', False):
-            u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, g_params, step_size)
+            u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, g_params, step_sizes)
             updates = foreach_scale_update(
-                g_params, updates, step_size,
+                g_params, updates, step_sizes,
                 u_state=u_states, v_state=v_states,
                 target_scale=spectral_targets,
             )
         else:
             if use_atan2:
-                step_size = step_size * A
-            torch._foreach_mul_(updates, step_size)
+                step_sizes = [s * A for s in step_sizes]
+            torch._foreach_mul_(updates, step_sizes)
 
-        # Compute fisher_wd scalers if needed
+        # Compute fisher_wd scalers if needed.
+        # denom already carries the adaptive eps (non-atan2 branch), and the
+        # reference passes eps=None to _get_fisher_wd_scaler here, so pass
+        # None to avoid double-adding eps.
         wd_scalers = None
         if fisher_wd:
-            wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, group['eps'])
+            wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, use_atan2, None)
 
-        # Apply update and weight decay via foreach helper
+        # Apply update and weight decay via foreach helper.
+        # NOTE: weight decay uses the plain lr (not the bias-corrected
+        # step_size), mirroring AdamW_adv which passes group['lr'] to
+        # apply_parameter_update.
         group_anchors = anchor_groups.get((g_params[0].device, g_params[0].dtype), None) if cwd != 0.0 else None
         foreach_apply_parameter_update(
-            self, g_params, group, updates, step_size,
+            self, g_params, group, updates, lr,
             wd_scaler=wd_scalers,
             anchors=group_anchors if cwd != 0.0 else None,
         )

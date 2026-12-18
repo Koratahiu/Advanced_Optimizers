@@ -158,47 +158,64 @@ def _foreach_iterative_ortho_project_matrix(
 ) -> list[torch.Tensor]:
     """
     Foreach implementation of iterative_ortho_project for 2D matrices.
+
+    Mirrors util.OrthoGrad.iterative_ortho_project: the projection dim is
+    chosen per tensor by aspect ratio (row-first iff m > n), and target norms
+    are clamped with the shape-derived lower bound 1/sqrt(dim_size). Since the
+    triton reductions take a single dim per launch, tensors are split into the
+    two dim groups and each group runs the loop with its own (dim, 1-dim).
     """
-    g = grads_2d
-    w = params_2d
-    m, n = w[0].shape
+    groups: dict[int, list[int]] = {0: [], 1: []}
+    for i, w in enumerate(params_2d):
+        m, n = w.shape
+        groups[0 if m > n else 1].append(i)
 
-    dim = 0 # row_first
+    results: list[torch.Tensor | None] = [None] * len(params_2d)
 
-    # Pre-compute per-tensor norm-squared along each dim
-    w_sq = torch._foreach_mul(w, w)
-    p_norm_sq_dim = triton_foreach_sum(w_sq, dim=dim, keepdim=True)
-    torch._foreach_add_(p_norm_sq_dim, 1e-30)
-    p_norm_sq_adim = triton_foreach_sum(w_sq, dim=1 - dim, keepdim=True)
-    torch._foreach_add_(p_norm_sq_adim, 1e-30)
-    del w_sq
-    norm_lb_dim = 1 / math.sqrt(m)
-    norm_lb_adim = 1 / math.sqrt(n)
-    target_norm_dim = triton_foreach_norm(g, dim=dim, keepdim=True)
-    target_norm_adim = triton_foreach_norm(g, dim=1 - dim, keepdim=True)
-    torch._foreach_clamp_min_(target_norm_dim, 1e-8)
-    torch._foreach_clamp_min_(target_norm_adim, 1e-8)
+    for dim, idx in groups.items():
+        if not idx:
+            continue
+        w = [params_2d[i] for i in idx]
+        g = [grads_2d[i] for i in idx]
+        adim = 1 - dim
 
-    for _ in range(iters):
-        # First dimension (row)
-        dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=dim, keepdim=True)
-        projs = torch._foreach_div_(dots, p_norm_sq_dim)
-        torch._foreach_addcmul_(g, projs, w, value=-1.01)
-        g_norms = triton_foreach_norm(g, dim=dim, keepdim=True)
-        torch._foreach_clamp_min_(g_norms, norm_lb_dim)
-        torch._foreach_mul_(g, target_norm_dim)
-        torch._foreach_div_(g, g_norms)
+        # Pre-compute per-tensor norm-squared along each dim
+        w_sq = torch._foreach_mul(w, w)
+        p_norm_sq_dim = triton_foreach_sum(w_sq, dim=dim, keepdim=True)
+        torch._foreach_add_(p_norm_sq_dim, 1e-30)
+        p_norm_sq_adim = triton_foreach_sum(w_sq, dim=adim, keepdim=True)
+        torch._foreach_add_(p_norm_sq_adim, 1e-30)
+        del w_sq
+        norm_lb_dim = [1.0 / math.sqrt(x.shape[dim]) for x in w]
+        norm_lb_adim = [1.0 / math.sqrt(x.shape[adim]) for x in w]
+        target_norm_dim = triton_foreach_norm(g, dim=dim, keepdim=True)
+        torch._foreach_clamp_min_(target_norm_dim, norm_lb_dim)
+        target_norm_adim = triton_foreach_norm(g, dim=adim, keepdim=True)
+        torch._foreach_clamp_min_(target_norm_adim, norm_lb_adim)
 
-        # Second dimension (col)
-        dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=1 - dim, keepdim=True)
-        projs = torch._foreach_div_(dots, p_norm_sq_adim)
-        torch._foreach_addcmul_(g, projs, w, value=-1.01)
-        g_norms = triton_foreach_norm(g, dim=1 - dim, keepdim=True)
-        torch._foreach_clamp_min_(g_norms, norm_lb_adim)
-        torch._foreach_mul_(g, target_norm_adim)
-        torch._foreach_div_(g, g_norms)
+        for _ in range(iters):
+            # First dimension
+            dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=dim, keepdim=True)
+            projs = torch._foreach_div_(dots, p_norm_sq_dim)
+            torch._foreach_addcmul_(g, projs, w, value=-1.01)
+            g_norms = triton_foreach_norm(g, dim=dim, keepdim=True)
+            torch._foreach_clamp_min_(g_norms, norm_lb_dim)
+            torch._foreach_mul_(g, target_norm_dim)
+            torch._foreach_div_(g, g_norms)
 
-    return g
+            # Second dimension
+            dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=adim, keepdim=True)
+            projs = torch._foreach_div_(dots, p_norm_sq_adim)
+            torch._foreach_addcmul_(g, projs, w, value=-1.01)
+            g_norms = triton_foreach_norm(g, dim=adim, keepdim=True)
+            torch._foreach_clamp_min_(g_norms, norm_lb_adim)
+            torch._foreach_mul_(g, target_norm_adim)
+            torch._foreach_div_(g, g_norms)
+
+        for j, i in enumerate(idx):
+            results[i] = g[j]
+
+    return results
 
 
 def foreach_flattened_ortho_project(

@@ -3,7 +3,28 @@ from torch import Tensor
 
 from typing import Dict, Any
 
+from .. import param_update
 from ..scaled_optm import adjust_wds, scale_wd
+
+
+def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
+    """
+    torch._foreach requires homogeneous operand types. A per-param wd list can
+    mix 0-dim Tensors (matrix params, whenever decay_factor is a tensor) with
+    Python floats (vector params zeroed by scale_wd), which crashes
+    torch._foreach_mul/addcmul_ with a TypeError. Convert float entries to
+    0-dim fp32 tensors in that case (0-dim tensors behave like scalars in type
+    promotion, so bf16/fp16 params are unaffected; all-float and all-tensor
+    lists are returned unchanged to keep the fast paths).
+    """
+    if not any(isinstance(v, Tensor) for v in vals):
+        return vals
+    if all(isinstance(v, Tensor) for v in vals):
+        return vals
+    return [
+        v if isinstance(v, Tensor) else torch.tensor(v, device=device, dtype=torch.float32)
+        for v in vals
+    ]
 
 def _apply_weight_decay(
     p_calc: list[torch.Tensor] | tuple[Tensor, ...],
@@ -20,11 +41,12 @@ def _apply_weight_decay(
     """
     cautious = group.get('cautious_wd', False)
 
-    # Normalize targets to lists (single Tensor passed in is wrapped)
+    # Normalize targets to lists. A single Tensor is broadcast to all params:
+    # wrapping it as a 1-element list would misalign when indexing per param.
     if wd_target is not None and not isinstance(wd_target, (list, tuple)):
-        wd_target = [wd_target]
+        wd_target = [wd_target] * len(p_calc)
     if cwd_target is not None and not isinstance(cwd_target, (list, tuple)):
-        cwd_target = [cwd_target]
+        cwd_target = [cwd_target] * len(p_calc)
 
     # Standard Weight Decay (pulls toward zero).
     # Per-tensor wd lists may contain None entries (e.g. vectors excluded by
@@ -43,6 +65,9 @@ def _apply_weight_decay(
             wd_update = [update_calc[i] for i in keep]
             wd_vals = [scaled_wd[i] for i in keep]
             wd_target_local = [wd_target_local[i] for i in keep]
+            # Mixed Tensor/float lists crash torch._foreach (homogeneous operand
+            # types required); normalize floats to 0-dim tensors.
+            wd_vals = _wd_vals_to_tensors(wd_vals, p_calc[0].device)
         # Cautious Weight Decay: only decay if the update pushes in the same direction as the decay
         if cautious:
             # Cautious decoupled weight decay
@@ -82,6 +107,13 @@ def _apply_weight_decay(
         cwd_vals = scaled_cwd
         if isinstance(scaled_cwd, (list, tuple)):
             keep = [i for i, v in enumerate(scaled_cwd) if v is not None]
+            # Params without an anchor (e.g. LoRA/OFT params, exempt from
+            # centered wd by _init_anchor) get no centered decay, mirroring the
+            # per-parameter 'anchor_data' in state check in the reference path.
+            if anchors is not None:
+                keep = [i for i in keep if anchors[i] is not None]
+            if cwd_target is not None:
+                keep = [i for i in keep if cwd_target[i] is not None]
             cwd_p = [p_calc[i] for i in keep]
             cwd_update = [update_calc[i] for i in keep]
             cwd_vals = [scaled_cwd[i] for i in keep]
@@ -89,6 +121,9 @@ def _apply_weight_decay(
                 cwd_target = [cwd_target[i] for i in keep]
             if anchors is not None:
                 anchors = [anchors[i] for i in keep]
+            cwd_vals = _wd_vals_to_tensors(cwd_vals, p_calc[0].device)
+        if not cwd_p:
+            return
         if cwd_target is not None:
             decay_target = cwd_target
         else:
@@ -156,6 +191,13 @@ def foreach_apply_parameter_update(
             rounding. Required for the `torch.compile` path.
         decoupled: Whenever to use the true decoupled weight decay.
         wd_scaler: A multiplier/tensor to scale the calculated wd/cwd magnitude (e.g. for Fisher Adam WD).
+
+    Note:
+        bf16 stochastic rounding (``self.stochastic_rounding``) is applied here
+        for non-compiled groups: bf16 params are upcast to fp32, decayed and
+        updated there, then stochastic-rounded back. It is skipped for
+        ``compiled_optimizer`` groups because copy_stochastic_ draws from
+        torch.Generator (not torch.compile-path friendly).
     """
     wd = group["weight_decay"] if wd is None else wd
     cwd = group.get("centered_wd", 0.0)
@@ -171,6 +213,8 @@ def foreach_apply_parameter_update(
     # Per-parameter wd/cwd adjustment and dimension scaling, mirroring
     # apply_parameter_update (adjust_wds + scale_wd). Without this the
     # foreach path decays OFT/vector/matrix params with the raw wd.
+    # adjust_wds always applies; scale_wd is gated on the group flag, exactly
+    # like the reference path (param_update.apply_parameter_update).
     if scaled_wd is not None or scaled_cwd is not None:
         scaled_wds: list[float | None] = []
         scaled_cwds: list[float | None] = []
@@ -178,9 +222,9 @@ def foreach_apply_parameter_update(
             p_wd, p_cwd = adjust_wds(wd, cwd, p)
             w = p_wd * decay_factor if p_wd != 0 else None
             c = p_cwd * decay_factor if p_cwd != 0 else None
-            if w is not None:
+            if w is not None and scaled_wd_group:
                 w = scale_wd(w, p, skip_vectors=True)
-            if c is not None:
+            if c is not None and scaled_wd_group:
                 c = scale_wd(c, p, skip_vectors=False)
             scaled_wds.append(w)
             scaled_cwds.append(c)
@@ -211,10 +255,35 @@ def foreach_apply_parameter_update(
                 else:
                     scaled_cwd = scaled_cwd * wd_scaler
 
+    # bf16 stochastic rounding: upcast bf16 params to fp32, apply weight decay
+    # and the update there, then stochastic-round back (mirrors
+    # param_update.apply_parameter_update). Skipped on the compiled path.
+    stochastic_rounding = (
+        getattr(self, 'stochastic_rounding', False)
+        and not group.get('compiled_optimizer', False)
+    )
+    sr_idx: list[int] = []
+    if stochastic_rounding:
+        p_calc = list(params)
+        sr_idx = [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
+        for i in sr_idx:
+            p_calc[i] = params[i].float()
+        if sr_idx:
+            # Mirror the reference: compute the decay/update in fp32. bf16
+            # updates must be upcast too (foreach needs homogeneous dtypes and
+            # the reference applies decay to update_fp32).
+            update = [u.float() if u.dtype == torch.bfloat16 else u for u in update]
+    else:
+        p_calc = params
+
     if scaled_wd is not None or scaled_cwd is not None:
-        _apply_weight_decay(params, update, group, scaled_wd, scaled_cwd, wd_target, cwd_target, anchors)
+        _apply_weight_decay(p_calc, update, group, scaled_wd, scaled_cwd, wd_target, cwd_target, anchors)
 
     # Apply main update
-    torch._foreach_add_(params, update, alpha=-1.0)
+    torch._foreach_add_(p_calc, update, alpha=-1.0)
+
+    if stochastic_rounding:
+        for i in sr_idx:
+            param_update.copy_stochastic_(params[i], p_calc[i], inplace=True)
 
     del update

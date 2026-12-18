@@ -43,14 +43,23 @@ def foreach_get_signsgd_wd_target(
     stochastic_sign: bool = False,
     noise: list[torch.Tensor] | None = None,
     is_vector: bool = False,
+    raw_noise: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """
     Computes a signed weight decay target.
+
+    noise:     noise reused from the update SSO (tent-mapped in place, the
+               compiled-path reuse semantics of signed_util.get_signsgd_wd_target).
+    raw_noise: pre-drawn fresh noise used as-is (non-compiled reference
+               semantics: get_signsgd_wd_target draws its own noise when the
+               caller passes none). Takes precedence over noise.
     """
     if stochastic_sign:
-        # Uncorrelated "new" uniform noise in [-1, 1) without calling RNG again.
-        # This uses the chaotic Tent Map: f(x) = 2|x| - 1.
-        if noise:
+        if raw_noise is not None:
+            noise = raw_noise
+        elif noise is not None:
+            # Uncorrelated "new" uniform noise in [-1, 1) without calling RNG again.
+            # This uses the chaotic Tent Map: f(x) = 2|x| - 1.
             # noise.abs_().mul_(2.0).sub_(1.0)
             torch._foreach_abs_(noise)
             torch._foreach_mul_(noise, 2)
@@ -63,7 +72,10 @@ def foreach_get_signsgd_wd_target(
     if denom:
         triton_foreach_atan2_(wd_target, denom)
         target_norm = torch._foreach_norm(wd_target, ord=2)
-        torch._foreach_clamp_min_(target_norm, 1e-8)
+        # Shape-derived lower bound (matches signed_util.get_signsgd_wd_target's
+        # 1/sqrt(numel) clamp; a fixed 1e-8 would diverge for large matrices).
+        lb = [1.0 / math.sqrt(p.numel()) for p in params]
+        torch._foreach_clamp_min_(target_norm, lb)
     else:
         target_norm = [math.sqrt(p.numel()) for p in params]
 

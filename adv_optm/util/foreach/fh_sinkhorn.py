@@ -3,9 +3,13 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
-from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, triton_vector_sum
+from .triton import triton_bmm, triton_foreach_atan2_, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, triton_vector_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
+
+# Small groups use the fused single-tensor OFT Sinkhorn kernel (2 launches per
+# tensor) instead of the foreach path (~5*iters + ~10 launches per group).
+_FUSED_OFT_SINKHORN_MAX = 8
 
 
 def _foreach_norm_by_dims(
@@ -109,22 +113,26 @@ def _foreach_sinkhorn_matrix(
         p_norm_sq_dim = None
         p_norm_sq_adim = None
 
+    # Pre-computed per-iteration invariants (hoisted out of the sinkhorn loop)
+    adims = [1 - d for d in dims]
+    n = len(g)
+
     for it in range(iters):
         # First normalization step (per-tensor dim)
         norm1 = _foreach_norm_by_dims(g, dims)
-        torch._foreach_clamp_min_(norm1, [norm_lb_dims[j] for j in range(len(g))])
-        torch._foreach_mul_(g, [scale_firsts[j] / norm1[j] for j in range(len(g))])
+        torch._foreach_clamp_min_(norm1, norm_lb_dims)
+        torch._foreach_mul_(g, [scale_firsts[j] / norm1[j] for j in range(n)])
 
         if ortho_project and w[0] is not None:
             g = _foreach_ortho_project_matrix(g, w, p_norm_sq_dim, dims, scale_firsts)
 
         # Second normalization step (1 - per-tensor dim)
-        norm2 = _foreach_norm_by_dims(g, [1 - d for d in dims])
-        torch._foreach_clamp_min_(norm2, [norm_lb_adims[j] for j in range(len(g))])
-        torch._foreach_mul_(g, [scale_seconds[j] / norm2[j] for j in range(len(g))])
+        norm2 = _foreach_norm_by_dims(g, adims)
+        torch._foreach_clamp_min_(norm2, norm_lb_adims)
+        torch._foreach_mul_(g, [scale_seconds[j] / norm2[j] for j in range(n)])
 
         if ortho_project and w[0] is not None:
-            g = _foreach_ortho_project_matrix(g, w, p_norm_sq_adim, [1 - d for d in dims], scale_seconds)
+            g = _foreach_ortho_project_matrix(g, w, p_norm_sq_adim, adims, scale_seconds)
 
     return g
 
@@ -182,14 +190,18 @@ def foreach_get_sinkhorn_wd_scaler(
     p_2d = [p.view(p.shape[0], -1) for p in params]
     row_norms = triton_foreach_norm(p_2d, ord=2, dim=1, keepdim=True)
     col_norms = triton_foreach_norm(p_2d, ord=2, dim=0, keepdim=True)
-    torch._foreach_clamp_min_(row_norms, 1e-8)
-    torch._foreach_clamp_min_(col_norms, 1e-8)
+    # Shape-derived lower bounds (mirror the reference's 1/sqrt(dim_size) clamps)
+    row_lb = [1.0 / math.sqrt(x.shape[1]) for x in p_2d]
+    col_lb = [1.0 / math.sqrt(x.shape[0]) for x in p_2d]
+    torch._foreach_clamp_min_(row_norms, row_lb)
+    torch._foreach_clamp_min_(col_norms, col_lb)
     torch._foreach_sqrt_(row_norms)
     torch._foreach_sqrt_(col_norms)
 
-    if row_denom:
-        torch._foreach_sqrt_(row_denom)
-        torch._foreach_sqrt_(col_denom)
+    if row_denom and col_denom:
+        # Non-mutating sqrt: the caller's denom tensors must stay intact
+        row_denom = torch._foreach_sqrt(row_denom)
+        col_denom = torch._foreach_sqrt(col_denom)
         triton_foreach_atan2_(row_norms, row_denom)
         triton_foreach_atan2_(col_norms, col_denom)
 
@@ -198,7 +210,7 @@ def foreach_get_sinkhorn_wd_scaler(
 
     # Normalize the scaler so its mean is 1.0
     means = triton_foreach_mean(wd_scaler)
-    torch._foreach_clamp_min_(means, 1e-8)
+    torch._foreach_clamp_min_(means, 1e-12)
     torch._foreach_div_(wd_scaler, means)
 
     # Reshape back to original parameter shapes
@@ -246,6 +258,23 @@ def foreach_apply_oft_sinkhorn(
             # Mixed ortho eligibility within a group: per-tensor torch fallback.
             for j, i in enumerate(idx):
                 results[i] = _apply_oft_sinkhorn_single_torch(sub_u[j], iters, sub_p[j], ortho_project)
+            continue
+
+        # Small groups: the fused single-tensor kernel beats the foreach path
+        # on launch count. Note it keeps intermediates in fp32 registers, so it
+        # is slightly more precise than the foreach path (which rounds to the
+        # storage dtype each iteration).
+        if len(idx) <= _FUSED_OFT_SINKHORN_MAX and all(
+            oft_sinkhorn_supported(u, sub_p[j] if sub_p is not None else None, has_ortho, bs, u.shape[-1])
+            for j, u in enumerate(sub_u)
+        ):
+            for j, u in enumerate(sub_u):
+                rows, cols, _ = scaled_optm.get_cached_structural_tensors(bs, bs, u.device)
+                results[idx[j]] = oft_sinkhorn_single(
+                    u, bs, iters=iters, rows=rows, cols=cols,
+                    p=sub_p[j] if sub_p is not None else None,
+                    ortho_project=has_ortho,
+                )
             continue
 
         group_results = _foreach_oft_sinkhorn_group(sub_u, sub_p, bs, iters, has_ortho)
