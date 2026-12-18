@@ -128,12 +128,6 @@ class SignSGD_adv(torch.optim.Optimizer):
             if centered_wd != 0.0 and centered_wd_mode != 'full':
                 _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
             if compiled_optimizer:
-                # foreach and torch.compile are mutually exclusive: the foreach
-                # step calls Triton helpers (SSO sinkhorn norms, atan2 wd,
-                # spectral bmm/mv) whose device pointer-table dispatchers are
-                # not dynamo-traceable, and measured compile benefit on the
-                # elementwise foreach paths is only ~1.2x while foreach-eager
-                # already beats non-foreach-compiled. Fail loudly instead.
                 _foreach_unsupported.append("compiled_optimizer")
             if _foreach_unsupported:
                 raise ValueError(
