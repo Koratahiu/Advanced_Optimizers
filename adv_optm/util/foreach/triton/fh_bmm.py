@@ -49,7 +49,7 @@ _BMM_TL_DTYPES = {
 }
 
 
-# ----------------------------------------------------------------------------- kernels
+# kernels
 
 @triton.jit
 def _bmm_gemm_kernel(
@@ -280,7 +280,7 @@ def _bmm_grouped_gemv_kernel(
         last_end += num_tiles
 
 
-# ----------------------------------------------------------------------------- helpers
+# helpers
 
 def _bmm_ok(a: torch.Tensor, b: torch.Tensor) -> bool:
     """True when the pair can be handled by the Triton kernels."""
@@ -414,7 +414,7 @@ def _grouped_bmm(
     return outs
 
 
-# ----------------------------------------------------------------------------- public API
+# public API
 
 def triton_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """

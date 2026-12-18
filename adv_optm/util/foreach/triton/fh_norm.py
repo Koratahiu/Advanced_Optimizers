@@ -45,7 +45,7 @@ _TL_DTYPE = {
 }
 
 
-# ----------------------------------------------------------------------------- kernels
+# kernels
 
 @triton.jit
 def _vec_norm_row_kernel(
@@ -198,7 +198,7 @@ def _vec_norm_col_grouped_kernel(
         last_end += num_tiles
 
 
-# ----------------------------------------------------------------------------- helpers
+# helpers
 
 def _normalize_ord(ord_):
     """Return (is_supported, is_inf)."""
@@ -335,7 +335,7 @@ def _grouped_norm(
             for i, r in zip(members, resolved)}
 
 
-# ----------------------------------------------------------------------------- public API
+# public API
 
 def triton_vector_norm(
     x: torch.Tensor,

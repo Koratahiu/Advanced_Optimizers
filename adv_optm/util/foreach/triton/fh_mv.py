@@ -47,7 +47,7 @@ _MV_TL_DTYPES = {
 }
 
 
-# ----------------------------------------------------------------------------- kernels
+# kernels
 
 @triton.jit
 def _mv_kernel(
@@ -134,7 +134,7 @@ def _mv_grouped_kernel(
         last_end += num_tiles
 
 
-# ----------------------------------------------------------------------------- helpers
+# helpers
 
 def _mv_ok(a: torch.Tensor, v: torch.Tensor) -> bool:
     """True when the pair can be handled by the Triton kernels."""
@@ -203,7 +203,7 @@ def _grouped_mv(
     return outs
 
 
-# ----------------------------------------------------------------------------- public API
+# public API
 
 def triton_mv(a: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     """
