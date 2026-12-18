@@ -3,10 +3,9 @@ from torch import Tensor
 
 import math
 
-from ...util import param_update
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
-from ...util.foreach.fh_param_update import foreach_apply_parameter_update, foreach_precompute_sr_noise
+from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_signed_util import (
     apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
     foreach_get_signsgd_wd_target,
@@ -61,37 +60,6 @@ def foreach_step(self, group: dict) -> None:
                 anchor_groups[key] = []
             anchor_groups[key].append(anchors[i])
 
-    # Pre-draw stochastic-rounding and SSO noise OUTSIDE the compiled region
-    # (Generator ops are not fullgraph-compile friendly), consuming the seeded
-    # generator in the reference's per-param order: for each param, the SSO
-    # sign/wd/cwd noise first (drawn inside _step_parameter via
-    # apply_stochastic_sign_/get_signsgd_wd_target with noise=None), then the
-    # SR int tensor (drawn last inside apply_parameter_update). Matches the
-    # non-compiled reference's fresh-noise semantics (no tent-map reuse).
-    sso = group.get('stochastic_sign', False)
-    geo_wd = group.get('geometric_wd', False) and group['weight_decay'] > 0
-    cwd = group.get('centered_wd', 0.0)
-    sr_noise = sso_upd = sso_wd = sso_cwd = None
-    if self.stochastic_rounding or sso:
-        sr_noise = []
-        if sso:
-            sso_upd, sso_wd, sso_cwd = [], [], []
-        for p in params:
-            is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
-            if sso and not is_vector:
-                sso_upd.append(param_update._get_random_noise_for_sso(p))
-                sso_wd.append(param_update._get_random_noise_for_sso(p) if geo_wd else None)
-                sso_cwd.append(param_update._get_random_noise_for_sso(p) if (cwd > 0 and 'anchor_data' in self.state[p]) else None)
-            elif sso:
-                sso_upd.append(None)
-                sso_wd.append(None)
-                sso_cwd.append(None)
-            sr_noise.append(
-                param_update._get_random_int_for_sr(p)
-                if (self.stochastic_rounding and p.dtype == torch.bfloat16)
-                else None
-            )
-
     lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
     if group.get('compiled_optimizer', False):
         self._compiled_foreach_step = torch.compile(
@@ -103,7 +71,7 @@ def foreach_step(self, group: dict) -> None:
     else:
         foreach_step_fn = _foreach_step
 
-    foreach_step_fn(self, group, params, grads, momentum_buffers, state_steps, anchor_groups, lr, sr_noise, sso_upd, sso_wd, sso_cwd)
+    foreach_step_fn(self, group, params, grads, momentum_buffers, state_steps, anchor_groups, lr)
 
 
 @torch.no_grad()
@@ -116,10 +84,6 @@ def _foreach_step(
     state_steps,
     anchor_groups,
     lr,
-    sr_noise=None,
-    sso_upd=None,
-    sso_wd=None,
-    sso_cwd=None,
 ) -> None:
     momentum = group['momentum']
     sso = group.get('stochastic_sign', False)
@@ -135,30 +99,25 @@ def _foreach_step(
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     # Group tensors by (device, dtype) for foreach ops
-    grouped = _group_by_device_dtype(params, grads, momentum_buffers, state_steps, sr_noise, sso_upd, sso_wd, sso_cwd)
+    grouped = _group_by_device_dtype(params, grads, momentum_buffers, state_steps)
 
-    for (g_params, g_grads, g_momentum_buffers, g_steps, g_sr_noise, g_nupd, g_nwd, g_ncwd) in grouped.values():
+    for (g_params, g_grads, g_momentum_buffers, g_steps) in grouped.values():
         if len(g_params) == 0:
             continue
 
         # Separate vector and matrix params
-        vec_params, vec_grads, vec_mbufs, vec_sr = [], [], [], []
-        mat_params, mat_grads, mat_mbufs, mat_sr, mat_nupd, mat_nwd, mat_ncwd = [], [], [], [], [], [], []
-        for p, g, mbuf, sn, nu, nw, nc in zip(g_params, g_grads, g_momentum_buffers, g_sr_noise, g_nupd, g_nwd, g_ncwd):
+        vec_params, vec_grads, vec_mbufs = [], [], []
+        mat_params, mat_grads, mat_mbufs = [], [], []
+        for p, g, mbuf in zip(g_params, g_grads, g_momentum_buffers):
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if is_vector:
                 vec_params.append(p)
                 vec_grads.append(g)
                 vec_mbufs.append(mbuf)
-                vec_sr.append(sn)
             else:
                 mat_params.append(p)
                 mat_grads.append(g)
                 mat_mbufs.append(mbuf)
-                mat_sr.append(sn)
-                mat_nupd.append(nu)
-                mat_nwd.append(nw)
-                mat_ncwd.append(nc)
 
         # Matrix path
         if mat_params:
@@ -168,14 +127,12 @@ def _foreach_step(
                 self, mat_params, mat_grads, mat_mbufs, g_steps, group,
                 momentum, sso, normed_mt, nesterov, nesterov_coef,
                 snr_cond, geometric_wd, lr, anchors=group_anchors,
-                noise_upd=mat_nupd, noise_wd=mat_nwd, noise_cwd=mat_ncwd,
             )
             foreach_apply_parameter_update(
                 self, mat_params, group, mat_updates, lr,
                 wd_target=mat_wd_targets,
                 cwd_target=mat_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=mat_sr,
             )
 
         # Vector path
@@ -192,7 +149,6 @@ def _foreach_step(
                 wd_target=vec_wd_targets,
                 cwd_target=vec_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=vec_sr,
             )
 
 
@@ -213,22 +169,27 @@ def _foreach_step_matrix(
     geometric_wd,
     lr,
     anchors=None,
-    noise_upd=None,
-    noise_wd=None,
-    noise_cwd=None,
 ):
-    """Foreach optimization step for 2D+ matrix parameters.
-
-    noise_upd/noise_wd/noise_cwd: pre-drawn SSO noise aligned with `params`
-    (drawn in foreach_step outside the compiled region; noise_cwd entries are
-    None for params without an anchor). The reference path draws noise per
-    parameter — update noise first, then (geometric_wd) the wd-target noise,
-    then (centered_wd) the cwd-target noise — consecutively per param, with
-    fresh noise (no tent map); pre-drawing in that exact order keeps RNG
-    consumption matching the non-foreach reference; application stays
-    batched below.
-    """
+    """Foreach optimization step for 2D+ matrix parameters."""
     cwd = group.get('centered_wd', 0.0)
+    # SSO noise: the reference path draws noise per parameter — update noise
+    # first, then (geometric_wd) the wd-target noise, then (centered_wd) the
+    # cwd-target noise — consecutively per param. Pre-draw in that exact order
+    # so RNG consumption matches the non-foreach reference; application stays
+    # batched below.
+    noise_upd = noise_wd = noise_cwd = None
+    if sso:
+        need_wd = geometric_wd and group["weight_decay"] > 0
+        cwd_idx = set()
+        if cwd > 0 and anchors is not None:
+            cwd_idx = {i for i in range(len(params)) if anchors[i] is not None}
+        noise_upd, noise_wd, noise_cwd = [], [], []
+        for i, g in enumerate(grads):
+            noise_upd.append(_get_random_noise_for_sso(g))
+            if need_wd:
+                noise_wd.append(_get_random_noise_for_sso(g))
+            if i in cwd_idx:
+                noise_cwd.append(_get_random_noise_for_sso(g))
 
     # Apply sign or stochastic sign to gradient if normed_momentum
     if normed_mt:
@@ -281,8 +242,8 @@ def _foreach_step_matrix(
     cwd_targets = None
     if geometric_wd and group["weight_decay"] > 0:
         # The non-compiled reference draws FRESH noise for the wd/cwd targets
-        # (get_signsgd_wd_target with noise=None); the pre-drawn noise is
-        # passed raw (no tent map) so values and RNG consumption both match.
+        # (get_signsgd_wd_target with noise=None); pass the pre-drawn noise
+        # raw (no tent map) so values and RNG consumption both match.
         wd_targets = foreach_get_signsgd_wd_target(
             params, denom=denom, stochastic_sign=sso, raw_noise=noise_wd, is_vector=False)
         if cwd > 0 and anchors is not None:
@@ -291,8 +252,7 @@ def _foreach_step_matrix(
                 idxs = [i for i, _ in valid]
                 deltas = [d for _, d in valid]
                 sub = foreach_get_signsgd_wd_target(
-                    deltas, denom=denom, stochastic_sign=sso,
-                    raw_noise=[noise_cwd[i] for i, _ in valid], is_vector=False)
+                    deltas, denom=denom, stochastic_sign=sso, raw_noise=noise_cwd, is_vector=False)
                 cwd_targets = [None] * len(params)
                 for j, i in enumerate(idxs):
                     cwd_targets[i] = sub[j]
@@ -405,21 +365,26 @@ def _foreach_step_vector(
     return updates, wd_targets, cwd_targets
 
 
-def _group_by_device_dtype(params, grads, momentum_buffers, state_steps, sr_noise=None, sso_upd=None, sso_wd=None, sso_cwd=None):
+def _group_by_device_dtype(params, grads, momentum_buffers, state_steps):
     """Groups tensors by (device, dtype) for foreach operations."""
     groups: dict = {}
     for i in range(len(params)):
         key = (params[i].device, params[i].dtype)
         if key not in groups:
-            groups[key] = [[], [], [], [], [], [], [], []]
+            groups[key] = [[], [], [], []]
         groups[key][0].append(params[i])
         groups[key][1].append(grads[i])
         # momentum_buffers may be empty when momentum=0
         groups[key][2].append(momentum_buffers[i] if momentum_buffers else None)
         groups[key][3].append(state_steps[i])
-        groups[key][4].append(sr_noise[i] if sr_noise is not None else None)
-        groups[key][5].append(sso_upd[i] if sso_upd is not None else None)
-        groups[key][6].append(sso_wd[i] if sso_wd is not None else None)
-        groups[key][7].append(sso_cwd[i] if sso_cwd is not None else None)
     return groups
+
+
+def _get_random_noise_for_sso(source: torch.Tensor) -> torch.Tensor:
+    """
+    Generates a random noise tensor for Stochastic Sign operator.
+    This function is not torch.compile-path friendly due to its use of torch.Generator.
+    """
+    from ...util import param_update
+    return param_update._get_random_noise_for_sso(source)
 

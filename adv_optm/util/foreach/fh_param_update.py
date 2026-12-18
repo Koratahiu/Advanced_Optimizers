@@ -163,29 +163,6 @@ def _apply_weight_decay(
             del decay_target
 
 
-def foreach_precompute_sr_noise(optimizer, params: list[torch.Tensor] | tuple[Tensor, ...]) -> list[Tensor | None] | None:
-    """
-    Pre-generates the stochastic-rounding random int tensors for all bf16
-    params, in param order (None entries for non-bf16 params). Mirrors the
-    non-foreach compiled path, which pre-generates random_int_tensor per param
-    in step_parameter before the compiled region; drawing here (outside any
-    compiled function) keeps torch.Generator-based RNG out of the graph —
-    generator ops are not fullgraph-compile friendly — and consumes the
-    seeded generator in the same order as the reference path.
-
-    Returns None when stochastic rounding is off.
-    """
-    if not getattr(optimizer, 'stochastic_rounding', False):
-        return None
-    noise: list[Tensor | None] = []
-    for p in params:
-        if p.dtype == torch.bfloat16:
-            noise.append(param_update._get_random_int_for_sr(p))
-        else:
-            noise.append(None)
-    return noise
-
-
 def foreach_apply_parameter_update(
     self,
     params: list[torch.Tensor] | tuple[Tensor, ...],
@@ -198,7 +175,6 @@ def foreach_apply_parameter_update(
     wd_target: Tensor | None = None,
     cwd_target: Tensor | None = None,
     anchors: list[torch.Tensor] | tuple[Tensor, ...] | None = None,
-    random_int_tensors: list[Tensor | None] | None = None,
 ) -> None:
     """
     Applies decoupled weight decay (standard, cautious, centered) and the final
@@ -211,22 +187,17 @@ def foreach_apply_parameter_update(
         update: The pre-calculated update tensor (e.g., scaled gradient or momentum term).
         lr: The current learning rate.
         wd: Optional float value for weight decay, if another value other than group["weight_decay"] is needed.
+        random_int_tensor: Optional pre-generated random tensor for stochastic
+            rounding. Required for the `torch.compile` path.
         decoupled: Whenever to use the true decoupled weight decay.
-        random_int_tensors: Optional pre-generated random int tensors for
-            stochastic rounding, aligned with `params` (None entries for
-            non-bf16 params). Required for the `torch.compile` path (see
-            foreach_precompute_sr_noise); when absent, noise is drawn per
-            param inside copy_stochastic_ instead.
         wd_scaler: A multiplier/tensor to scale the calculated wd/cwd magnitude (e.g. for Fisher Adam WD).
 
     Note:
-        bf16 stochastic rounding (``self.stochastic_rounding``) is applied here:
-        bf16 params are upcast to fp32, decayed and updated there, then
-        stochastic-rounded back. On the ``compiled_optimizer`` path the noise
-        tensors must be pre-generated outside the compiled region (Generator
-        ops are not fullgraph-compile friendly) and passed in via
-        ``random_int_tensors``; otherwise noise is drawn per param inside
-        copy_stochastic_.
+        bf16 stochastic rounding (``self.stochastic_rounding``) is applied here
+        for non-compiled groups: bf16 params are upcast to fp32, decayed and
+        updated there, then stochastic-rounded back. It is skipped for
+        ``compiled_optimizer`` groups because copy_stochastic_ draws from
+        torch.Generator (not torch.compile-path friendly).
     """
     wd = group["weight_decay"] if wd is None else wd
     cwd = group.get("centered_wd", 0.0)
@@ -286,9 +257,11 @@ def foreach_apply_parameter_update(
 
     # bf16 stochastic rounding: upcast bf16 params to fp32, apply weight decay
     # and the update there, then stochastic-round back (mirrors
-    # param_update.apply_parameter_update). The noise may be pre-generated
-    # (compiled path) or drawn here (uncompiled path).
-    stochastic_rounding = getattr(self, 'stochastic_rounding', False)
+    # param_update.apply_parameter_update). Skipped on the compiled path.
+    stochastic_rounding = (
+        getattr(self, 'stochastic_rounding', False)
+        and not group.get('compiled_optimizer', False)
+    )
     sr_idx: list[int] = []
     if stochastic_rounding:
         p_calc = list(params)
@@ -311,12 +284,6 @@ def foreach_apply_parameter_update(
 
     if stochastic_rounding:
         for i in sr_idx:
-            noise = random_int_tensors[i] if random_int_tensors is not None else None
-            if noise is not None:
-                # Pre-generated noise (compiled path): compile-friendly core.
-                param_update._copy_stochastic_core_(params[i], p_calc[i], noise, inplace=True)
-            else:
-                # Draw noise here (uncompiled path).
-                param_update.copy_stochastic_(params[i], p_calc[i], inplace=True)
+            param_update.copy_stochastic_(params[i], p_calc[i], inplace=True)
 
     del update
