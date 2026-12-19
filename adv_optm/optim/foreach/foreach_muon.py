@@ -259,30 +259,18 @@ def _foreach_adamuon_second_moment(self, group: dict, states: list, params: list
     for idxs in vbuckets.values():
         g_vts = [vts[i] for i in idxs]
         torch._foreach_mul_(g_vts, beta2)
-        v_dtype = g_vts[0].dtype
         g_upd = [updates[i] for i in idxs]
-        if g_upd[0].dtype != v_dtype:
-            # reference's addcmul_ casts lower-precision updates up (exact for fp32)
-            g_upd = [u.float() if u.dtype != v_dtype else u for u in g_upd]
         torch._foreach_addcmul_(g_vts, g_upd, g_upd, value=1.0 - beta2)
 
         g_den = torch._foreach_sqrt(g_vts)
         if group['use_atan2']:
-            # update.atan2_(denom): fused triton foreach atan2 (falls back to
-            # Tensor.atan2_ per pair when dtypes differ, matching torch's
-            # mixed-dtype in-place semantics)
+            # update.atan2_(denom)
             triton_foreach_atan2_(g_upd, g_den)
-        elif all(updates[i].dtype == g_den[j].dtype for j, i in enumerate(idxs)):
-            # denom.sqrt_().add_(adaptive_eps); update.div_(denom)
+        else:
+            # denom.sqrt_().add_(adaptive_eps); update.div_(denom).
             eps_list = [scale_eps(group['eps'], params[i]) for i in idxs]
             torch._foreach_add_(g_den, eps_list)
             torch._foreach_div_(g_upd, g_den)
-        else:
-            # Mixed update/state dtype: the reference divides the lower-precision
-            # update by the higher-precision denom in-place (torch promotes), so
-            # mirror it exactly instead of foreach-promoting.
-            for j, i in enumerate(idxs):
-                updates[i].div_(g_den[j])
 
 
 @torch.no_grad()
