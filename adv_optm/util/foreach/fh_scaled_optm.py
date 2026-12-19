@@ -13,7 +13,7 @@ def foreach_scale_update(
     u_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     v_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     target_scale: list | None = None,
-) -> tuple[Tensor, ...]:
+) -> list[Tensor, ...]:
     """
     Applies adaptive scaling to the parameter update based on the parameter's
     role (DoRA, OFT, or LoRA/Full Finetuning).
@@ -28,7 +28,7 @@ def foreach_scale_update(
         The scaled update tensors.
     """
     if not params:
-        return tuple(update)
+        return list(update)
 
     # Classify params by role, keeping per-param indices so each group can be
     # processed independently and reassembled in the original order. The
@@ -86,7 +86,10 @@ def foreach_scale_update(
         for j, i in enumerate(spec_idx):
             results[i] = spec_out[j]
 
-    return tuple(results)
+    # Return the list directly: every caller either indexes/iterates it or
+    # passes it to foreach_apply_parameter_update; a tuple() conversion here
+    # was an O(n) round-trip (Muon immediately re-wrapped it in list()).
+    return results
 
 @torch.no_grad()
 def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr: float | Tensor | list | tuple) -> tuple[Tensor, ...]:

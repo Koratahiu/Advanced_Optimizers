@@ -584,6 +584,6 @@ def _foreach_spectral_oft_sinkhorn_group(
         device=updates[0].device,
         dtype=sigmas[0].dtype,
     )
-    scales = torch._foreach_div(list(target_buf.unbind(0)), sigmas)  # ts / sigma
+    scales = torch._foreach_div(target_buf.unbind(0), sigmas)  # ts / sigma
     torch._foreach_mul_(scales, lr)                                  # lr * (ts / sigma)
     torch._foreach_mul_(updates, scales)

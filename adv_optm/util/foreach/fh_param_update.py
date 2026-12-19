@@ -267,18 +267,18 @@ def foreach_apply_parameter_update(
     # (compiled path) or drawn here (uncompiled path).
     stochastic_rounding = getattr(self, 'stochastic_rounding', False)
     sr_idx: list[int] = []
+    p_calc = params
     if stochastic_rounding:
-        p_calc = list(params)
         sr_idx = [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
-        for i in sr_idx:
-            p_calc[i] = params[i].float()
         if sr_idx:
+            # Only copy the param list when there is something to upcast.
+            p_calc = list(params)
+            for i in sr_idx:
+                p_calc[i] = params[i].float()
             # Mirror the reference: compute the decay/update in fp32. bf16
             # updates must be upcast too (foreach needs homogeneous dtypes and
             # the reference applies decay to update_fp32).
             update = [u.float() if u.dtype == torch.bfloat16 else u for u in update]
-    else:
-        p_calc = params
 
     if scaled_wd is not None or scaled_cwd is not None:
         _apply_weight_decay(p_calc, update, group, scaled_wd, scaled_cwd, wd_target, cwd_target, anchors)

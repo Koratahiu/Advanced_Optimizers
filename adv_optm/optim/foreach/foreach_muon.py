@@ -207,9 +207,9 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         u_states = [st['spectral_u'] for st in states]
         v_states = [st['spectral_v'] for st in states]
         _, _, spectral_target = _foreach_collect_spectral_vars(self, params, lr)
-        ns_outs = list(foreach_scale_update(params, ns_outs, lr,
-                                            u_state=u_states, v_state=v_states,
-                                            target_scale=spectral_target))
+        ns_outs = foreach_scale_update(params, ns_outs, lr,
+                                       u_state=u_states, v_state=v_states,
+                                       target_scale=spectral_target)
     else:
         _foreach_rms_adjustment(ns_outs, step_scale, group.get('rms_rescaling', True))
 

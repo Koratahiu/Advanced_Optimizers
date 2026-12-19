@@ -284,7 +284,7 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
 def _out_shape(x: torch.Tensor, d: int):
     out_shape = list(x.shape)
     out_shape[d] = 1
-    return tuple(out_shape)
+    return out_shape
 
 
 # Device numel-table cache for the global-mean path (same idea as _PTR_TABLE_CACHE in
@@ -360,7 +360,7 @@ def _grouped_mean(
         outer = t.numel() // (dim_size * inner_size)
         out_shape = list(t.shape)
         out_shape[d] = 1
-        outs[i] = torch.empty(tuple(out_shape), device=t.device, dtype=out_dtype)
+        outs[i] = torch.empty(out_shape, device=t.device, dtype=out_dtype)
         resolved.append((i, d, dim_size, inner_size, outer))
 
     row_members = [r for r in resolved if r[3] == 1]

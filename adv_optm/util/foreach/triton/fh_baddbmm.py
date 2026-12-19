@@ -310,7 +310,7 @@ def _get_ab_table(pairs: list[tuple[float, float]], device) -> torch.Tensor:
     key = (device, tuple(pairs))
     table = _ab_table_cache.get(key)
     if table is None:
-        table = torch.tensor([list(p) for p in pairs], device=device, dtype=torch.float32)
+        table = torch.tensor(pairs, device=device, dtype=torch.float32)
         _ab_table_cache[key] = table
         if len(_ab_table_cache) > _AB_TABLE_CACHE_MAX:
             _ab_table_cache.popitem(last=False)

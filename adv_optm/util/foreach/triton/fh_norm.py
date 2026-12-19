@@ -299,7 +299,7 @@ def _grouped_norm(
         outer = t.numel() // (dim_size * inner_size)
         out_shape = list(t.shape)
         out_shape[d] = 1
-        outs[i] = torch.empty(tuple(out_shape), device=t.device, dtype=t.dtype)
+        outs[i] = torch.empty(out_shape, device=t.device, dtype=t.dtype)
         resolved.append((i, d, dim_size, inner_size, outer))
 
     row_members = [r for r in resolved if r[3] == 1]
@@ -359,7 +359,7 @@ def triton_vector_norm(
 
     out_shape = list(x.shape)
     out_shape[d] = 1
-    out = _launch(x, d, dim_size, inner_size, is_inf, tuple(out_shape))
+    out = _launch(x, d, dim_size, inner_size, is_inf, out_shape)
     return out if keepdim else out.squeeze(d)
 
 
