@@ -3,6 +3,7 @@ import torch
 from torch import Tensor
 
 from .. import scaled_optm
+from .fh_cast_util import _foreach_cast_to
 from .triton import triton_foreach_atan2_, triton_foreach_bmm, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, oft_sinkhorn_single, oft_sinkhorn_supported
 
 # foreach version of adv_optm\util\sinkhorn.py
@@ -69,7 +70,12 @@ def foreach_apply_sr_sinkhorn(
 
     mat_results = _foreach_sinkhorn_matrix(mat_updates, mat_params, iters, ortho_project)
 
-    return [r.view(s).to(d) for r, s, d in zip(mat_results, original_shapes, original_dtypes)]
+    # .to(d) is a no-op here (sinkhorn preserves each update's dtype), but keep
+    # it as a defensive cast -- via one foreach copy, not per-tensor launches.
+    return _foreach_cast_to(
+        [r.view(s) for r, s in zip(mat_results, original_shapes)],
+        original_dtypes,
+    )
 
 
 def _foreach_sinkhorn_matrix(
@@ -531,8 +537,10 @@ def _foreach_spectral_oft_sinkhorn_group(
 
     # ---- Power iteration for the per-block spectral norm estimate ----
     dtype = updates[0].dtype
-    u_3d = [self.state[p]['spectral_u'].unsqueeze(-1).to(dtype) for p in params]
-    v_3d = [self.state[p]['spectral_v'].unsqueeze(-1).to(dtype) for p in params]
+    u_states = [self.state[p]['spectral_u'] for p in params]
+    v_states = [self.state[p]['spectral_v'] for p in params]
+    u_3d = _foreach_cast_to([u.unsqueeze(-1) for u in u_states], [dtype] * len(u_states))
+    v_3d = _foreach_cast_to([v.unsqueeze(-1) for v in v_states], [dtype] * len(v_states))
 
     # v_raw = G^T @ u (triton_foreach_bmm handles the G.mT views without a copy)
     v_raws = triton_foreach_bmm([g.mT for g in Gs], u_3d)

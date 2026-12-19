@@ -1,6 +1,7 @@
 import torch
 import math
 
+from .fh_cast_util import _foreach_cast_to
 from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_sum
 
 # foreach version of adv_optm\util\OrthoGrad.py
@@ -50,8 +51,14 @@ def foreach_per_row_ortho_project(
             vec_params.append(p)
             vec_grads.append(g)
         else:
-            mat_params.append(p.view(p.shape[0], -1).float())
-            mat_grads.append(g.view(g.shape[0], -1).float())
+            mat_params.append(p.view(p.shape[0], -1))
+            mat_grads.append(g.view(g.shape[0], -1))
+
+    # fp32 upcast of the matrices in one foreach copy (mirrors the reference's
+    # per-tensor .float(); fp32 inputs pass through as-is, so the in-place
+    # projection below can still mutate fp32 caller grads -- as before)
+    mat_params = _foreach_cast_to(mat_params, [torch.float32] * len(mat_params))
+    mat_grads = _foreach_cast_to(mat_grads, [torch.float32] * len(mat_grads))
 
     # Vector tensors: use flattened foreach version
     vec_results = foreach_flattened_ortho_project(vec_params, vec_grads) if vec_params else []
@@ -60,14 +67,20 @@ def foreach_per_row_ortho_project(
     mat_results = _foreach_per_row_ortho_project_matrix(mat_params, mat_grads) if mat_params else []
 
     # Reassemble in original order, restoring original shapes/dtypes for matrices
-    result = []
+    # (the dtype cast is one foreach copy instead of per-tensor .to() launches)
+    mat_idx = [j for j, is_vector in enumerate(is_vec_flags) if not is_vector]
+    mat_outs = _foreach_cast_to(
+        [mat_results[i].view(grads[j].shape) for i, j in enumerate(mat_idx)],
+        [grads[j].dtype for j in mat_idx],
+    )
+    result: list = [None] * len(params)
     vi = mi = 0
-    for p, g, is_vector in zip(params, grads, is_vec_flags):
+    for j, is_vector in enumerate(is_vec_flags):
         if is_vector:
-            result.append(vec_results[vi])
+            result[j] = vec_results[vi]
             vi += 1
         else:
-            result.append(mat_results[mi].view(g.shape).to(g.dtype))
+            result[j] = mat_outs[mi]
             mi += 1
     return result
 

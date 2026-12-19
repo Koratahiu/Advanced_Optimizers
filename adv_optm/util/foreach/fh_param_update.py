@@ -5,6 +5,7 @@ from typing import Dict, Any
 
 from .. import param_update
 from ..scaled_optm import adjust_wds, scale_wd
+from .fh_cast_util import _foreach_cast_to
 
 
 def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
@@ -271,14 +272,18 @@ def foreach_apply_parameter_update(
     if stochastic_rounding:
         sr_idx = [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
         if sr_idx:
-            # Only copy the param list when there is something to upcast.
+            # Upcast the bf16 params AND their bf16 updates to fp32 in foreach
+            # copies (foreach needs homogeneous dtypes and the reference
+            # applies decay to update_fp32). Only copy the param list when
+            # there is something to upcast.
+            up = _foreach_cast_to([params[i] for i in sr_idx], [torch.float32] * len(sr_idx))
             p_calc = list(params)
-            for i in sr_idx:
-                p_calc[i] = params[i].float()
-            # Mirror the reference: compute the decay/update in fp32. bf16
-            # updates must be upcast too (foreach needs homogeneous dtypes and
-            # the reference applies decay to update_fp32).
-            update = [u.float() if u.dtype == torch.bfloat16 else u for u in update]
+            for i, x in zip(sr_idx, up):
+                p_calc[i] = x
+            update = _foreach_cast_to(
+                update,
+                [torch.float32 if u.dtype == torch.bfloat16 else u.dtype for u in update],
+            )
 
     if scaled_wd is not None or scaled_cwd is not None:
         _apply_weight_decay(p_calc, update, group, scaled_wd, scaled_cwd, wd_target, cwd_target, anchors)

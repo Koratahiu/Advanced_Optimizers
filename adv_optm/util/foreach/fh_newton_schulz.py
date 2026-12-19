@@ -23,6 +23,7 @@ import math
 
 import torch
 
+from .fh_cast_util import _foreach_cast_to
 from .triton import triton_foreach_baddbmm
 
 __all__ = ["foreach_newton_schulz"]
@@ -56,15 +57,7 @@ def foreach_newton_schulz(
     # Per-matrix prep: bf16 cast, transpose view, spectral-norm normalization.
     # bf16 inputs are used as-is (their normalization mutates them, mirroring the
     # reference); only non-bf16 inputs get a cast copy, in one foreach copy.
-    Xs: list[torch.Tensor] = list(G_list)
-    cast_idx = [i for i, g in enumerate(G_list) if g.dtype != torch.bfloat16]
-    if cast_idx:
-        bufs = torch._foreach_copy_(
-            [torch.empty_like(G_list[i], dtype=torch.bfloat16) for i in cast_idx],
-            [G_list[i] for i in cast_idx],
-        )
-        for i, x in zip(cast_idx, bufs):
-            Xs[i] = x
+    Xs = _foreach_cast_to(G_list, [torch.bfloat16] * len(G_list))
 
     ts = [x.size(-2) > x.size(-1) for x in Xs]
     views = [x.mT if t else x for x, t in zip(Xs, ts)]
@@ -141,9 +134,11 @@ def foreach_newton_schulz(
             # X' = a * X + B @ X
             X3 = triton_foreach_baddbmm(X3, B, X3, beta=a, alpha=1.0)
 
-    # Transpose back if necessary and cast to the input dtype.
+    # Transpose back if necessary and cast to the input dtype (one foreach
+    # copy instead of a per-tensor .to(); transposed outputs keep the stride-
+    # preserving copy layout -- values are bitwise identical to .to()).
     outs: list[torch.Tensor] = []
-    for x3, t, g in zip(X3, ts, G_list):
+    for x3, t in zip(X3, ts):
         y = x3.mT if t else x3
-        outs.append(y.squeeze(0).to(g.dtype))
-    return outs
+        outs.append(y.squeeze(0))
+    return _foreach_cast_to(outs, [g.dtype for g in G_list])

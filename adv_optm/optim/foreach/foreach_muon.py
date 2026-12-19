@@ -26,6 +26,7 @@ from ...util.Muon_util import approx_mars
 from ...util.scaled_optm import scale_eps
 from ...util.state_util import get_state
 from ...util import Muon_AuxAdam
+from ...util.foreach.fh_cast_util import _foreach_cast_to
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_newton_schulz import foreach_newton_schulz
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
@@ -135,7 +136,7 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
 
     # state_precision 'fp32' upcast (factored/bf16_sr/int8_sr are gated out
     if group.get('state_precision', 'auto') == 'fp32':
-        grads = [g.float() for g in grads]
+        grads = _foreach_cast_to(grads, [torch.float32] * len(grads))
 
     # OrthoGrad
     grads = _foreach_orthogonalize_gradient(params, grads, group.get('orthogonal_gradient', 'disabled'))
