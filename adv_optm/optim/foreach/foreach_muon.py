@@ -32,7 +32,7 @@ from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_scaled_optm import _foreach_collect_spectral_vars, foreach_scale_update
 from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_mean
 
-# AdaMuon atan2 scaling constant (mirrors AdaMuon_adv.A)
+# AdaMuon atan2 scaling constant
 A = 4 / math.pi
 
 
