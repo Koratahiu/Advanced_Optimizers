@@ -125,8 +125,7 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         if p.dim() < 2:
             raise ValueError(
                 "foreach muon path requires muon params with ndim >= 2 (got a "
-                f"{p.dim()}D param {tuple(p.shape)}). The reference path raises "
-                "on 1-D muon params too; use vector_reshape or a lower rank."
+                f"{p.dim()}D param {tuple(p.shape)})."
             )
 
     # MARS-M (per param; mutates grads + last_grad in place, like approx_mars)
@@ -134,8 +133,7 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         for i in range(len(params)):
             grads[i] = approx_mars(grads[i], states[i]['last_grad'], group['mars_gamma'], beta1)
 
-    # state_precision 'fp32' upcast (factored/bf16_sr/int8_sr are gated out;
-    # mirrors upcast_grad_for_precision)
+    # state_precision 'fp32' upcast (factored/bf16_sr/int8_sr are gated out
     if group.get('state_precision', 'auto') == 'fp32':
         grads = [g.float() for g in grads]
 
@@ -191,13 +189,11 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         torch._foreach_add_(den, [neps] * len(ns_outs))
         torch._foreach_div_(ns_outs, [d.unsqueeze(1) for d in den])
 
-    # AdaMuon second moment + adaptive scaling (in-place; reshapes updates to
-    # the original param shape like the reference)
+    # AdaMuon second moment + adaptive scaling
     if is_adamuon and not group.get('normuon_variant', False):
         _foreach_adamuon_second_moment(self, group, states, params, ns_outs, beta2)
 
-    # Spectral normalization / RMS rescaling (operates on the NS output before
-    # the final reshape, like the reference; spectral uses the raw lr)
+    # Spectral normalization / RMS rescaling
     if is_adamuon:
         step_scale = lr * A if group['use_atan2'] and not group.get('normuon_variant', False) else lr
     else:
