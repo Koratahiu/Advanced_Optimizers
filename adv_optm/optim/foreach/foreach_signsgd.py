@@ -93,18 +93,8 @@ def foreach_step(self, group: dict) -> None:
                 else None
             )
 
-    lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
-    if group.get('compiled_optimizer', False):
-        self._compiled_foreach_step = torch.compile(
-            _foreach_step,
-            fullgraph=True,
-            dynamic=False
-        )
-        foreach_step_fn = self._compiled_foreach_step
-    else:
-        foreach_step_fn = _foreach_step
-
-    foreach_step_fn(self, group, params, grads, momentum_buffers, anchor_groups, lr, sr_noise, sso_upd, sso_wd, sso_cwd)
+    _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
+                  group['lr'], sr_noise, sso_upd, sso_wd, sso_cwd)
 
 
 @torch.no_grad()
@@ -164,7 +154,7 @@ def _foreach_step(
         if mat_params:
             group_anchors = anchor_groups.get(
                 (mat_params[0].device, mat_params[0].dtype, False), None) if cwd != 0.0 else None
-            mat_updates, mat_wd_targets, mat_cwd_targets = _foreach_step_matrix(
+            mat_updates, mat_wd_targets, mat_cwd_targets = _foreach_step_sign(
                 self, mat_params, mat_grads, mat_mbufs, group,
                 momentum, sso, normed_mt, nesterov, nesterov_coef,
                 snr_cond, geometric_wd, lr, anchors=group_anchors,
@@ -182,10 +172,11 @@ def _foreach_step(
         if vec_params:
             group_anchors = anchor_groups.get(
                 (vec_params[0].device, vec_params[0].dtype, True), None) if cwd != 0.0 else None
-            vec_updates, vec_wd_targets, vec_cwd_targets = _foreach_step_vector(
+            vec_updates, vec_wd_targets, vec_cwd_targets = _foreach_step_sign(
                 self, vec_params, vec_grads, vec_mbufs, group,
                 momentum, sso, normed_mt, nesterov, nesterov_coef,
                 snr_cond, geometric_wd, lr, anchors=group_anchors,
+                is_vector=True,
             )
             foreach_apply_parameter_update(
                 self, vec_params, group, vec_updates, lr,
@@ -197,7 +188,7 @@ def _foreach_step(
 
 
 @torch.no_grad()
-def _foreach_step_matrix(
+def _foreach_step_sign(
     self,
     params,
     grads,
@@ -212,27 +203,33 @@ def _foreach_step_matrix(
     geometric_wd,
     lr,
     anchors=None,
+    is_vector: bool = False,
     noise_upd=None,
     noise_wd=None,
     noise_cwd=None,
 ):
-    """Foreach optimization step for 2D+ matrix parameters.
+    """Foreach sign step shared by the matrix and vector parameter paths.
 
     noise_upd/noise_wd/noise_cwd: pre-drawn SSO noise aligned with `params`
-    (drawn in foreach_step before the batched step; noise_cwd entries are
-    None for params without an anchor). The reference path draws noise per
-    parameter — update noise first, then (geometric_wd) the wd-target noise,
-    then (centered_wd) the cwd-target noise — consecutively per param, with
-    fresh noise (no tent map); pre-drawing in that exact order keeps RNG
-    consumption matching the non-foreach reference; application stays
-    batched below.
+    (matrix path only; drawn in foreach_step before the batched step; the
+    noise_cwd entries are None for params without an anchor). The reference
+    path draws noise per parameter — update noise first, then (geometric_wd)
+    the wd-target noise, then (centered_wd) the cwd-target noise —
+    consecutively per param, with fresh noise (no tent map); pre-drawing in
+    that exact order keeps RNG consumption matching the non-foreach
+    reference; application stays batched below. Vector params (is_vector)
+    never draw SSO noise in the reference, so they pass no noise and every
+    sign short-circuits to the plain sign.
     """
     cwd = group.get('centered_wd', 0.0)
 
-    # Apply sign or stochastic sign to gradient if normed_momentum
+    # Apply sign or stochastic sign to gradient if normed_momentum.
+    # Vectors use plain sign: the reference never draws SSO noise for 1D
+    # params (apply_stochastic_sign_ short-circuits on is_vector), so no
+    # noise may be consumed here either.
     if normed_mt:
         if sso:
-            _foreach_apply_stochastic_sign_(grads, noise=noise_upd, is_vector=False)
+            _foreach_apply_stochastic_sign_(grads, noise=noise_upd, is_vector=is_vector)
         else:
             torch._foreach_sign_(grads)
 
@@ -271,7 +268,7 @@ def _foreach_step_matrix(
 
     if not normed_mt:
         if sso:
-            _foreach_apply_stochastic_sign_(updates, noise=noise_upd, is_vector=False)
+            _foreach_apply_stochastic_sign_(updates, noise=noise_upd, is_vector=is_vector)
         else:
             torch._foreach_sign_(updates)
 
@@ -282,118 +279,34 @@ def _foreach_step_matrix(
         # The non-compiled reference draws FRESH noise for the wd/cwd targets
         # (get_signsgd_wd_target with noise=None); the pre-drawn noise is
         # passed raw (no tent map) so values and RNG consumption both match.
+        # Vectors draw no SSO noise: stochastic_sign is gated off for them so
+        # the wd target takes the plain-sign path (matching the reference).
         wd_targets = foreach_get_signsgd_wd_target(
-            params, denom=denom, stochastic_sign=sso, raw_noise=noise_wd, is_vector=False)
+            params, denom=denom, stochastic_sign=sso and not is_vector,
+            raw_noise=noise_wd, is_vector=is_vector)
         if cwd > 0 and anchors is not None:
-            valid = [(i, params[i] - anchors[i]) for i in range(len(params)) if anchors[i] is not None]
-            if valid:
-                idxs = [i for i, _ in valid]
-                deltas = [d for _, d in valid]
+            idxs = [i for i in range(len(params)) if anchors[i] is not None]
+            if idxs:
+                deltas = torch._foreach_sub([params[i] for i in idxs],
+                                            [anchors[i] for i in idxs])
                 sub = foreach_get_signsgd_wd_target(
-                    deltas, denom=denom, stochastic_sign=sso,
-                    raw_noise=[noise_cwd[i] for i, _ in valid], is_vector=False)
+                    deltas, denom=denom, stochastic_sign=sso and not is_vector,
+                    raw_noise=[noise_cwd[i] for i in idxs] if noise_cwd is not None else None,
+                    is_vector=is_vector)
                 cwd_targets = [None] * len(params)
                 for j, i in enumerate(idxs):
                     cwd_targets[i] = sub[j]
 
     # Scale updates
     if group.get('spectral_normalization', False):
-        u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, params, lr)
-        updates = foreach_scale_update(params, updates, lr, u_state=u_states, v_state=v_states, target_scale=spectral_targets)
-    else:
-        scaling = lr
-        if snr_cond:
-            scaling = scaling * A
-        torch._foreach_mul_(updates, scaling)
-
-    return updates, wd_targets, cwd_targets
-
-
-@torch.no_grad()
-def _foreach_step_vector(
-    self,
-    params,
-    grads,
-    momentum_buffers,
-    group,
-    momentum,
-    sso,
-    normed_mt,
-    nesterov,
-    nesterov_coef,
-    snr_cond,
-    geometric_wd,
-    lr,
-    anchors=None,
-):
-    """Foreach optimization step for 1D vector parameters."""
-    # Apply sign or stochastic sign to gradient if normed_momentum.
-    # Vectors use plain sign: the reference never draws SSO noise for 1D
-    # params (apply_stochastic_sign_ short-circuits on is_vector), so no
-    # noise may be consumed here either.
-    if normed_mt:
-        torch._foreach_sign_(grads)
-
-    # Compute SNR conditioning denominator if needed
-    denom = None
-    if snr_cond and momentum > 0:
-        denom = torch._foreach_mul(momentum_buffers, momentum_buffers)
-        torch._foreach_sub_(denom, 1.0)
-        torch._foreach_neg_(denom)
-        torch._foreach_clamp_min_(denom, 1e-30)
-        torch._foreach_sqrt_(denom)
-
-    # Compute update
-    if momentum > 0:
-        # normed_grads uses the previous buffer (matches the non-foreach path)
-        normed_grads = None
-        if nesterov and normed_mt:
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            normed_grads = torch._foreach_abs(momentum_buffers)
-            torch._foreach_mul_(normed_grads, grads)
-        # Update the momentum buffer; the update is then computed from the fresh buffer
-        torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
-        updates = torch._foreach_clone(momentum_buffers)
-        if nesterov and normed_mt:
-            torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
-        elif nesterov:
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
-    else:
-        updates = torch._foreach_clone(grads)
-
-    # SNR conditioning: atan2 with denom
-    if snr_cond and momentum > 0:
-        triton_foreach_atan2_(updates, denom)
-
-    if not normed_mt:
-        # is_vector=True short-circuits the SSO helper to plain sign, matching
-        # the reference for 1D params (no noise is drawn).
-        torch._foreach_sign_(updates)
-
-    # Compute geometric_wd target if needed
-    wd_targets = None
-    cwd_targets = None
-    if geometric_wd and group["weight_decay"] > 0:
-        # is_vector=True short-circuits apply_stochastic_sign_ to plain sign,
-        # matching the reference for 1D params (noise is not needed).
-        wd_targets = foreach_get_signsgd_wd_target(
-            params, denom=denom, stochastic_sign=sso, is_vector=True)
-        cwd = group.get('centered_wd', 0.0)
-        if cwd > 0 and anchors is not None:
-            valid = [(i, params[i] - anchors[i]) for i in range(len(params)) if anchors[i] is not None]
-            if valid:
-                idxs = [i for i, _ in valid]
-                deltas = [d for _, d in valid]
-                sub = foreach_get_signsgd_wd_target(
-                    deltas, denom=denom, stochastic_sign=sso, is_vector=True)
-                cwd_targets = [None] * len(params)
-                for j, i in enumerate(idxs):
-                    cwd_targets[i] = sub[j]
-
-    # Scale updates
-    if group.get('spectral_normalization', False):
-        updates = foreach_max_abs_normalization(updates, lr)
+        if is_vector:
+            # Vector params carry no spectral state (init_spectral_norm is
+            # gated on is_spectral); the reference's scale_update routes them
+            # straight to max-abs normalization.
+            updates = foreach_max_abs_normalization(updates, lr)
+        else:
+            u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, params, lr)
+            updates = foreach_scale_update(params, updates, lr, u_state=u_states, v_state=v_states, target_scale=spectral_targets)
     else:
         scaling = lr
         if snr_cond:

@@ -54,6 +54,7 @@ def foreach_step(self, group: dict) -> None:
     cwd = group.get('centered_wd', 0.0)
     sr = getattr(self, 'stochastic_rounding', False)
     anchors: list = [None] * len(params)
+    anchor_refs: list = [None] * len(params)
     random_int_tensors: list = [None] * len(params)
 
     # Per-param prep in ORIGINAL param order: init state, collect the
@@ -64,13 +65,25 @@ def foreach_step(self, group: dict) -> None:
     for i, p in enumerate(params):
         self._init_state(p, group)
         if cwd != 0.0 and 'anchor_data' in self.state[p]:
-            # Mirror dequantize_anchor(..., p_calc.dtype): the fp32 SR path
-            # upcasts bf16 params (and their anchors) before the decay.
-            # 'full' mode is the only one supported in foreach (gated).
-            dtype = torch.float32 if (p.dtype == torch.bfloat16 and sr) else p.dtype
-            anchors[i] = self.state[p]['anchor_data'].to(dtype)
+            anchor_refs[i] = self.state[p]['anchor_data']
         if sr and p.dtype == torch.bfloat16:
             random_int_tensors[i] = param_update._get_random_int_for_sr(p)
+
+    # Batched anchor dtype cast: one foreach copy per device bucket
+    if cwd != 0.0:
+        anchor_idx = [i for i in range(len(params)) if anchor_refs[i] is not None]
+        if anchor_idx:
+            dev_buckets: dict = {}
+            for i in anchor_idx:
+                dev_buckets.setdefault(params[i].device, []).append(i)
+            for idxs in dev_buckets.values():
+                dtypes = [
+                    torch.float32 if (params[i].dtype == torch.bfloat16 and sr) else params[i].dtype
+                    for i in idxs
+                ]
+                cast = _foreach_cast_to([anchor_refs[i] for i in idxs], dtypes)
+                for i, x in zip(idxs, cast):
+                    anchors[i] = x
 
     muon_idx = [i for i, p in enumerate(params) if self.state[p]['is_muon']]
     adam_idx = [i for i, p in enumerate(params) if not self.state[p]['is_muon']]

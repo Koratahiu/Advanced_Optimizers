@@ -87,18 +87,8 @@ def foreach_step(self, group: dict) -> None:
             eps_groups[key] = []
         eps_groups[key].append(adaptive_eps[i])
 
-    lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
-    if group.get('compiled_optimizer', False):
-        self._compiled_foreach_step = torch.compile(
-            _foreach_step,
-            fullgraph=True,
-            dynamic=False
-        )
-        foreach_step_fn = self._compiled_foreach_step
-    else:
-        foreach_step_fn = _foreach_step
-
-    foreach_step_fn(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr)
+    _foreach_step(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
+                  anchor_groups, eps_groups, group['lr'])
 
     for p in all_params:
         self.state[p]['step'] += 1

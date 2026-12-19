@@ -61,18 +61,8 @@ def foreach_step(self, group: dict) -> None:
                 anchor_groups[key] = []
             anchor_groups[key].append(anchors[i])
 
-    lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
-    if group.get('compiled_optimizer', False):
-        self._compiled_foreach_step = torch.compile(
-            _foreach_step,
-            fullgraph=True,
-            dynamic=False
-        )
-        foreach_step_fn = self._compiled_foreach_step
-    else:
-        foreach_step_fn = _foreach_step
-
-    foreach_step_fn(self, group, params, grads, momentum_buffers, anchor_groups, lr)
+    _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
+                  group['lr'])
 
 
 @torch.no_grad()
@@ -336,10 +326,10 @@ def _foreach_step_vector(
         # Mirror SinkSGD_adv: centered wd target from (p - anchor) for vectors
         cwd = group.get('centered_wd', 0.0)
         if cwd > 0 and anchors is not None:
-            valid = [(i, params[i] - anchors[i]) for i in range(len(params)) if anchors[i] is not None]
-            if valid:
-                idxs = [i for i, _ in valid]
-                deltas = [d for _, d in valid]
+            idxs = [i for i in range(len(params)) if anchors[i] is not None]
+            if idxs:
+                deltas = torch._foreach_sub([params[i] for i in idxs],
+                                            [anchors[i] for i in idxs])
                 sub = foreach_get_signsgd_wd_target(deltas, denom=denom)
                 cwd_targets = [None] * len(params)
                 for j, i in enumerate(idxs):

@@ -229,7 +229,6 @@ class Adopt_adv(torch.optim.Optimizer):
 
         # Initialize compiled function (by parameter shape)
         self._compiled_step_fns = {}
-        self._compiled_foreach_step = None
 
     def load_state_dict(self, state_dict: dict) -> None:
         """

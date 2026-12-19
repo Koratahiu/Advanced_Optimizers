@@ -186,17 +186,14 @@ def foreach_spectral_normalization(
     torch._foreach_add_(u_state, u_raws)
 
     # Batched Spectral Scaling via Foreach Ops
-    # Create per-tensor epsilons in a single batched allocation
-    eps_buf = torch.tensor(
-        [1.0 / (math.sqrt(d_out) + math.sqrt(d_in)) for d_out, d_in in zip(d_outs, d_ins)],
-        device=update[0].device,
-        dtype=update[0].dtype,
-    )
-    eps_tensors = eps_buf.unbind(0)
+    # Per-tensor epsilons as a float scalar list: one fused multi-tensor
+    # kernel with no host->device copy (the previous torch.tensor(...,
+    # device=...) buffer cost an H2D copy every step).
+    eps_list = [1.0 / (math.sqrt(d_out) + math.sqrt(d_in)) for d_out, d_in in zip(d_outs, d_ins)]
 
     # Replaces python loop with 3 fused multi-tensor kernels:
     # scale = (lr * target_scale) / max(sigma, eps)
-    torch._foreach_maximum_(sigmas, eps_tensors)
+    torch._foreach_maximum_(sigmas, eps_list)
     torch._foreach_reciprocal_(sigmas)
     torch._foreach_mul_(sigmas, target_scale)
 
@@ -323,25 +320,14 @@ def apply_foreach_spectral_riemannian_oft(
             target_scales = [0.5 * sf * lr for sf in per_param_scale_factors]
         spectral_eps = 1.0 / (2.0 * math.sqrt(block_size))
 
-        # Create per-tensor epsilons in a single batched allocation
-        eps_buf = torch.tensor(
-            [spectral_eps] * g_n,
-            device=device,
-            dtype=sigma_list[0].dtype,
-        )
-        eps_tensors = eps_buf.unbind(0)
-        target_scale_buf = torch.tensor(
-            target_scales,
-            device=device,
-            dtype=sigma_list[0].dtype,
-        )
-        target_scale_tensors = target_scale_buf.unbind(0)
-
         # Apply clamp and scaling block-wise via fused foreach ops:
         # scale = lr * target_scale / max(sigma, eps)
-        torch._foreach_maximum_(sigma_list, eps_tensors)
+        # Float scalar lists keep this fused with no host->device copies (the
+        # previous torch.tensor(..., device=...) buffers cost an H2D copy per
+        # group per step).
+        torch._foreach_maximum_(sigma_list, [spectral_eps] * g_n)
         torch._foreach_reciprocal_(sigma_list)
-        torch._foreach_mul_(sigma_list, target_scale_tensors)
+        torch._foreach_mul_(sigma_list, target_scales)
 
         # Apply scaling in-place to all flat updates
         # sigma_list[i] has shape (batch_size, 1); update_flat_list[i] has shape (batch_size, n_el)

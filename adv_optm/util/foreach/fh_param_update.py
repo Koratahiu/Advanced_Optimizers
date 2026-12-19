@@ -22,10 +22,16 @@ def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
         return vals
     if all(isinstance(v, Tensor) for v in vals):
         return vals
-    return [
-        v if isinstance(v, Tensor) else torch.tensor(v, device=device, dtype=torch.float32)
-        for v in vals
-    ]
+    # One batched host->device allocation instead of one torch.tensor() H2D
+    # copy per float entry; unbind yields the same 0-dim views.
+    float_idx = [i for i, v in enumerate(vals) if not isinstance(v, Tensor)]
+    if not float_idx:
+        return vals
+    out = list(vals)
+    buf = torch.tensor([float(vals[i]) for i in float_idx], device=device, dtype=torch.float32)
+    for i, x in zip(float_idx, buf.unbind(0)):
+        out[i] = x
+    return out
 
 def _apply_weight_decay(
     p_calc: list[torch.Tensor] | tuple[Tensor, ...],

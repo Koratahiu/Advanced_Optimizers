@@ -66,18 +66,8 @@ def foreach_step(self, group: dict) -> None:
             eps_groups[key] = []
         eps_groups[key].append(adaptive_eps[i])
 
-    lr = torch.as_tensor(group['lr']) if group.get('compiled_optimizer', False) else group['lr']
-    if group.get('compiled_optimizer', False):
-        self._compiled_foreach_step = torch.compile(
-            _foreach_step,
-            fullgraph=True,
-            dynamic=False
-        )
-        foreach_step_fn = self._compiled_foreach_step
-    else:
-        foreach_step_fn = _foreach_step
-
-    foreach_step_fn(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr)
+    _foreach_step(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
+                  anchor_groups, eps_groups, group['lr'])
 
 
 @torch.no_grad()
@@ -104,10 +94,15 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
 
         # Bias correction. Per-parameter: state steps can diverge within a
         # (device, dtype) group when params join the group at different times;
-        # the reference corrects each param by its own step.
+        # the reference corrects each param by its own step. Steps are
+        # integers: computing the corrections as Python floats (fp64 pow,
+        # matching the reference's Python-float math) keeps the foreach ops
+        # on float scalar lists -- a CPU-tensor pow loop would launch one
+        # tiny kernel per param per step.
         if use_bias_correction:
-            sbc2s = [(1.0 - beta2 ** s) ** 0.5 for s in g_steps]
-            step_sizes = [lr / (1.0 - beta1 ** s) for s in g_steps]
+            steps = [int(s) for s in g_steps]
+            sbc2s = [(1.0 - beta2 ** s) ** 0.5 for s in steps]
+            step_sizes = [lr / (1.0 - beta1 ** s) for s in steps]
         else:
             sbc2s = None
             step_sizes = [lr] * len(g_params)
