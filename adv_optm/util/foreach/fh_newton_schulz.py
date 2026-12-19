@@ -7,8 +7,8 @@ per step regardless of how many parameters there are.
 
 Semantics per matrix mirror the reference exactly:
   * bf16 cast, transpose view when rows > cols, spectral-norm normalization
-    (per-tensor ``norm``/``clamp_min_``/``div_`` -- bitwise identical to the
-    reference), contiguous copy for the transposed case
+    (foreach norm/clamp/div -- bitwise identical to the reference), contiguous
+    copy for the transposed case
   * quintic: A = X @ X^T; B = b*A + c*(A@A); X' = a*X + B@X
   * CANS: per-matrix dynamic (c1, c3) from the evolving singular-value bounds
   * transpose back + cast to the input dtype
@@ -54,21 +54,45 @@ def foreach_newton_schulz(
     a, b, c = coeffs
 
     # Per-matrix prep: bf16 cast, transpose view, spectral-norm normalization.
-    # The norm/div mirror the reference ops exactly (bitwise-identical scale).
-    Xs: list[torch.Tensor] = []
-    transposed: list[bool] = []
-    for g in G_list:
-        x = g.to(torch.bfloat16)
-        t = x.size(-2) > x.size(-1)
-        if t:
-            x = x.mT
-        e = eps if eps is not None else 1.0 / math.sqrt(g.numel())
-        x.div_(x.norm(dim=(-2, -1), keepdim=True).clamp_min_(e))
-        Xs.append(x.contiguous())
-        transposed.append(t)
+    # bf16 inputs are used as-is (their normalization mutates them, mirroring the
+    # reference); only non-bf16 inputs get a cast copy, in one foreach copy.
+    Xs: list[torch.Tensor] = list(G_list)
+    cast_idx = [i for i, g in enumerate(G_list) if g.dtype != torch.bfloat16]
+    if cast_idx:
+        bufs = torch._foreach_copy_(
+            [torch.empty_like(G_list[i], dtype=torch.bfloat16) for i in cast_idx],
+            [G_list[i] for i in cast_idx],
+        )
+        for i, x in zip(cast_idx, bufs):
+            Xs[i] = x
+
+    ts = [x.size(-2) > x.size(-1) for x in Xs]
+    views = [x.mT if t else x for x, t in zip(Xs, ts)]
+
+    # The full Frobenius norm is transpose-invariant, so normalize the contiguous
+    # pre-transpose tensors (torch._foreach_* handles mixed devices; a plain
+    # float/scalar-list min avoids any intermediate tensor for the bounds).
+    norms = torch._foreach_norm(Xs)
+    if eps is not None:
+        torch._foreach_clamp_min_(norms, eps)
+    else:
+        torch._foreach_clamp_min_(norms, [1.0 / math.sqrt(g.numel()) for g in G_list])
+    torch._foreach_div_(Xs, norms)
+
+    # Materialize the transposed views; the reference's .contiguous() is a no-op
+    # for the non-transposed case (it returns the normalized tensor itself).
+    Ys: list[torch.Tensor] = list(views)
+    copy_idx = [i for i, t in enumerate(ts) if t]
+    if copy_idx:
+        bufs = torch._foreach_copy_(
+            [torch.empty_like(views[i]) for i in copy_idx],
+            [views[i] for i in copy_idx],
+        )
+        for i, x in zip(copy_idx, bufs):
+            Ys[i] = x
 
     # baddbmm operates on 3-D tensors; unsqueeze is a free view.
-    X3 = [x.unsqueeze(0) for x in Xs]
+    X3 = [x.unsqueeze(0) for x in Ys]
 
     if cns:
         # Chebyshev-accelerated Newton-Schulz (CANS): per-matrix dynamic (c1, c3)
@@ -117,10 +141,9 @@ def foreach_newton_schulz(
             # X' = a * X + B @ X
             X3 = triton_foreach_baddbmm(X3, B, X3, beta=a, alpha=1.0)
 
-    # Transpose back if necessary and cast to the input dtype (for bf16 inputs the
-    # .to() is a no-op view, matching the reference's in-place semantics).
+    # Transpose back if necessary and cast to the input dtype.
     outs: list[torch.Tensor] = []
-    for x3, t, g in zip(X3, transposed, G_list):
+    for x3, t, g in zip(X3, ts, G_list):
         y = x3.mT if t else x3
         outs.append(y.squeeze(0).to(g.dtype))
     return outs
