@@ -14,6 +14,11 @@ Supported:
     launches (row class + col class), via device-side size tables + pointer tables
     (like ``torch._foreach_*``; see ``fh_grouped`` and the Triton grouped-GEMM
     tutorial). Single-element lists use the dedicated single-tensor kernels.
+  * split-row reduction: a row reduction whose tile count under-subscribes the GPU
+    (few rows, e.g. full-norm-of-flattened-tensor) is split into a two-stage
+    chunked reduction (stage 1: partial sums-of-squares per (row, chunk); stage 2:
+    combine per row) so long rows are spread across all SMs; short-row workloads
+    keep the single-stage kernels untouched.
 
 Fallbacks (no error, torch is used instead):
   * CPU tensors, non-contiguous tensors, complex dtypes, tuple ``dim``, other ``ord`` values.
@@ -149,6 +154,147 @@ def _vec_norm_row_grouped_kernel(
 
 
 @triton.jit
+def _vec_norm_row_split_kernel(
+    x_ptr, ws_ptr,
+    dim_size, split, chunk_len,
+    BLOCK: tl.constexpr,
+    IS_INF: tl.constexpr,
+):
+    """Split-row stage 1 (single tensor): one program per (row, chunk). Reduces
+    ``chunk_len`` contiguous elements of one row and stores the fp32 partial
+    sum-of-squares (L2) or partial max (IS_INF) to ``ws_ptr[row*split + chunk]``.
+    ``chunk_len = cdiv(dim_size, split)``; the last chunk of a row may be shorter."""
+    pid = tl.program_id(0)
+    row_t = pid // split
+    cid = pid - row_t * split
+    start = cid * chunk_len
+    base = x_ptr + row_t.to(tl.int64) * dim_size + start.to(tl.int64)
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for off in range(0, chunk_len, BLOCK):
+        offs = off + tl.arange(0, BLOCK)
+        # both bounds: chunk-local length AND global tensor end (last chunk short)
+        m = (offs < chunk_len) & (start + offs < dim_size)
+        x = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+        if IS_INF:
+            acc = tl.maximum(acc, tl.abs(x))
+        else:
+            acc += x * x
+    if IS_INF:
+        r = tl.max(acc, axis=0)
+    else:
+        r = tl.sum(acc, axis=0)
+    tl.store(ws_ptr + pid, r)
+
+
+@triton.jit
+def _vec_norm_row_split_finish_kernel(
+    ws_ptr, out_ptr,
+    split,
+    BLOCK_S: tl.constexpr,
+    IS_INF: tl.constexpr,
+):
+    """Split-row stage 2 (single tensor): one program per row; combines the
+    ``split`` fp32 partials of stage 1 into the final norm."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_S)
+    p = tl.load(ws_ptr + row * split + offs, mask=offs < split, other=0.0)
+    if IS_INF:
+        r = tl.max(p, axis=0)
+    else:
+        r = tl.sqrt(tl.sum(p, axis=0))
+    tl.store(out_ptr + row, r.to(out_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _vec_norm_row_split_grouped_kernel(
+    x_table, ws_ptr, meta,
+    G,
+    NUM_SM: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    IS_INF: tl.constexpr,
+):
+    """Grouped persistent split-row stage 1 over tensors of *different* shapes.
+    Per-group meta row (int32, 3 values): rows, dim_size, split (uniform across
+    the bucket). Tiles per group: rows*split; tile t of group g handles row
+    t//split, chunk t%split of chunk_len = cdiv(dim_size, split)."""
+    tile_idx = tl.program_id(0)
+    last_end = 0
+    for g in range(G):
+        mb = meta + g * 3
+        rows = tl.load(mb + 0)
+        dim_size = tl.load(mb + 1)
+        split = tl.load(mb + 2)
+        chunk_len = (dim_size + split - 1) // split
+
+        num_tiles = rows * split
+
+        while tile_idx >= last_end and tile_idx < last_end + num_tiles:
+            x_ptr = tl.load(x_table + g).to(tl.pointer_type(DTYPE))
+            t = tile_idx - last_end
+            row_t = t // split
+            cid = t - row_t * split
+            start = cid * chunk_len
+            base = x_ptr + row_t.to(tl.int64) * dim_size + cid.to(tl.int64) * chunk_len
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for off in range(0, chunk_len, BLOCK):
+                offs = off + tl.arange(0, BLOCK)
+                m = (offs < chunk_len) & (start + offs < dim_size)
+                # NOTE: offs already includes `off` — load base + offs, NOT base + off + offs.
+                x = tl.load(base + offs, mask=m, other=0.0).to(tl.float32)
+                if IS_INF:
+                    acc = tl.maximum(acc, tl.abs(x))
+                else:
+                    acc += x * x
+            if IS_INF:
+                r = tl.max(acc, axis=0)
+            else:
+                r = tl.sum(acc, axis=0)
+            tl.store(ws_ptr + tile_idx, r)
+
+            tile_idx += NUM_SM
+        last_end += num_tiles
+
+
+@triton.jit
+def _vec_norm_row_split_finish_grouped_kernel(
+    ws_ptr, out_table, meta,
+    G,
+    NUM_SM: tl.constexpr,
+    DTYPE: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    IS_INF: tl.constexpr,
+):
+    """Grouped persistent split-row stage 2: one tile per row; combines the
+    group's ``split`` fp32 partials (workspace slots [ws_base, ws_base+rows*split))
+    into the final norm."""
+    tile_idx = tl.program_id(0)
+    last_end = 0
+    ws_base = 0
+    for g in range(G):
+        mb = meta + g * 3
+        rows = tl.load(mb + 0)
+        split = tl.load(mb + 2)
+
+        num_tiles = rows
+
+        while tile_idx >= last_end and tile_idx < last_end + num_tiles:
+            out_ptr = tl.load(out_table + g).to(tl.pointer_type(DTYPE))
+            row = (tile_idx - last_end).to(tl.int64)
+            offs = tl.arange(0, BLOCK_S)
+            p = tl.load(ws_ptr + (ws_base + row * split) + offs, mask=offs < split, other=0.0)
+            if IS_INF:
+                r = tl.max(p, axis=0)
+            else:
+                r = tl.sqrt(tl.sum(p, axis=0))
+            tl.store(out_ptr + row, r.to(out_ptr.dtype.element_ty))
+
+            tile_idx += NUM_SM
+        ws_base += rows * split
+        last_end += rows
+
+
+@triton.jit
 def _vec_norm_col_grouped_kernel(
     x_table, out_table, meta,
     G,
@@ -253,6 +399,29 @@ def _resolve_dim(x: torch.Tensor, dim: int) -> tuple[int, int, int]:
     return d, dim_size, inner_size
 
 
+# Split-row tuning: row kernels give one tile per row, so a reduction with few
+# but very long rows (e.g. full-norm-of-flattened-tensor: 1 row per tensor) would
+# only occupy `total_rows` SMs. Split such rows into chunks so the tile count
+# approaches SPLIT_TARGET_MULT * NUM_SM. Chunks stay >= _SPLIT_MIN_CHUNK elements
+# and rows shorter than _SPLIT_MIN_DIM keep the single-stage kernels (bitwise-
+# identical to pre-split behavior for the common short-row workloads).
+_SPLIT_MIN_DIM = 8192
+_SPLIT_MIN_CHUNK = 1024
+_SPLIT_MAX = 1024
+_SPLIT_TARGET_MULT = 4
+
+
+def _split_factor(device, total_rows: int, dim_sizes: list[int]) -> int:
+    """Chunks-per-row for the split-row reduction; 1 means 'do not split'."""
+    max_dim = max(dim_sizes)
+    if total_rows >= _SPLIT_TARGET_MULT * num_sms(device) or max_dim < _SPLIT_MIN_DIM:
+        return 1
+    target = _SPLIT_TARGET_MULT * num_sms(device)
+    split = -(-target // total_rows)  # ceil
+    split = min(split, _SPLIT_MAX, min(-(-d // _SPLIT_MIN_CHUNK) for d in dim_sizes))
+    return max(1, split)
+
+
 def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
             is_inf: bool, out_shape) -> torch.Tensor:
     """Single-tensor launch. Output is written flat as (outer, inner)."""
@@ -260,12 +429,27 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
     outer = out.numel() // inner_size if inner_size else 0
 
     if inner_size == 1:
-        BLOCK = min(1024, triton.next_power_of_2(dim_size))
-        num_warps = 8 if BLOCK >= 1024 else 4
-        _vec_norm_row_kernel[(outer,)](
-            x, out, dim_size, dim_size,
-            BLOCK=BLOCK, IS_INF=is_inf, num_warps=num_warps,
-        )
+        split = _split_factor(x.device, outer, [dim_size])
+        if split > 1:
+            chunk_len = triton.cdiv(dim_size, split)
+            BLOCK = min(1024, triton.next_power_of_2(chunk_len))
+            num_warps = 8 if BLOCK >= 1024 else 4
+            ws = torch.empty(outer * split, device=x.device, dtype=torch.float32)
+            _vec_norm_row_split_kernel[(outer * split,)](
+                x, ws, dim_size, split, chunk_len,
+                BLOCK=BLOCK, IS_INF=is_inf, num_warps=num_warps,
+            )
+            _vec_norm_row_split_finish_kernel[(outer,)](
+                ws, out, split,
+                BLOCK_S=triton.next_power_of_2(split), IS_INF=is_inf, num_warps=4,
+            )
+        else:
+            BLOCK = min(1024, triton.next_power_of_2(dim_size))
+            num_warps = 8 if BLOCK >= 1024 else 4
+            _vec_norm_row_kernel[(outer,)](
+                x, out, dim_size, dim_size,
+                BLOCK=BLOCK, IS_INF=is_inf, num_warps=num_warps,
+            )
     else:
         BLOCK_I = min(1024, triton.next_power_of_2(inner_size))
         num_warps = 8 if BLOCK_I >= 1024 else 4
@@ -307,16 +491,41 @@ def _grouped_norm(
 
     if row_members:
         idx = [r[0] for r in row_members]
-        meta = _get_meta_table([[r[4], r[2]] for r in row_members], device)
         x_table = _get_x_table([tensors[i].data_ptr() for i in idx], device, dtype)
-        out_table = _get_x_table([outs[i].data_ptr() for i in idx], device, dtype)
-        BLOCK = min(1024, triton.next_power_of_2(max(r[2] for r in row_members)))
-        _vec_norm_row_grouped_kernel[(num_sms(device),)](
-            x_table, out_table, meta, len(idx),
-            NUM_SM=num_sms(device), DTYPE=tl_dtype,
-            BLOCK=BLOCK, IS_INF=is_inf,
-            num_warps=8 if BLOCK >= 1024 else 4,
-        )
+        total_rows = sum(r[4] for r in row_members)
+        split = _split_factor(device, total_rows, [r[2] for r in row_members])
+        if split > 1:
+            # two-stage split-row reduction: stage 1 partials -> fp32 workspace,
+            # stage 2 combines per row (gating in _split_factor)
+            meta = _get_meta_table([[r[4], r[2], split] for r in row_members], device)
+            ws = torch.empty(sum(r[4] * split for r in row_members),
+                             device=device, dtype=torch.float32)
+            max_chunk = max(triton.cdiv(r[2], split) for r in row_members)
+            BLOCK = min(1024, triton.next_power_of_2(max_chunk))
+            _vec_norm_row_split_grouped_kernel[(num_sms(device),)](
+                x_table, ws, meta, len(idx),
+                NUM_SM=num_sms(device), DTYPE=tl_dtype,
+                BLOCK=BLOCK, IS_INF=is_inf,
+                num_warps=8 if BLOCK >= 1024 else 4,
+            )
+            out_table = _get_x_table([outs[i].data_ptr() for i in idx], device, dtype)
+            BLOCK_S = triton.next_power_of_2(split)
+            _vec_norm_row_split_finish_grouped_kernel[(num_sms(device),)](
+                ws, out_table, meta, len(idx),
+                NUM_SM=num_sms(device), DTYPE=tl_dtype,
+                BLOCK_S=BLOCK_S, IS_INF=is_inf,
+                num_warps=8 if BLOCK_S >= 1024 else 4,
+            )
+        else:
+            meta = _get_meta_table([[r[4], r[2]] for r in row_members], device)
+            out_table = _get_x_table([outs[i].data_ptr() for i in idx], device, dtype)
+            BLOCK = min(1024, triton.next_power_of_2(max(r[2] for r in row_members)))
+            _vec_norm_row_grouped_kernel[(num_sms(device),)](
+                x_table, out_table, meta, len(idx),
+                NUM_SM=num_sms(device), DTYPE=tl_dtype,
+                BLOCK=BLOCK, IS_INF=is_inf,
+                num_warps=8 if BLOCK >= 1024 else 4,
+            )
 
     if col_members:
         idx = [r[0] for r in col_members]
