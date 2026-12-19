@@ -271,12 +271,10 @@ def _foreach_adamuon_second_moment(self, group: dict, states: list, params: list
 
 @torch.no_grad()
 def _foreach_rms_adjustment(updates: list, lr: float, rms_rescaling: bool) -> None:
-    """foreach mirror of Muon_util.rms_adjustment (in-place). Per-tensor norms
-    keep torch.linalg.vector_norm so the scale is bitwise-identical to the
-    reference."""
+    """foreach mirror of Muon_util.rms_adjustment (in-place)."""
     if rms_rescaling:
         # RMS-aligned rescaling: target RMS 0.2 (Adam value)
-        norms = [torch.linalg.vector_norm(u) for u in updates]
+        norms = torch._foreach_norm(updates, 2)
         torch._foreach_clamp_min_(norms, 1e-8)
         scales = [(lr * 0.2 * math.sqrt(u.numel())) / n for n, u in zip(norms, updates)]
         torch._foreach_mul_(updates, scales)
