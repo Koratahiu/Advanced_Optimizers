@@ -288,10 +288,17 @@ def _foreach_rms_adjustment(updates: list, lr: float, rms_rescaling: bool) -> No
     """foreach mirror of Muon_util.rms_adjustment (in-place)."""
     if rms_rescaling:
         # RMS-aligned rescaling: target RMS 0.2 (Adam value)
-        norms = torch._foreach_norm(updates, 2)
-        torch._foreach_clamp_min_(norms, 1e-8)
-        scales = [(lr * 0.2 * math.sqrt(u.numel())) / n for n, u in zip(norms, updates)]
-        torch._foreach_mul_(updates, scales)
+        buckets: dict = {}
+        for i, u in enumerate(updates):
+            buckets.setdefault((u.device, u.dtype), []).append(i)
+        for idxs in buckets.values():
+            g_upd = [updates[i] for i in idxs]
+            norms = torch._foreach_norm(g_upd, 2)
+            torch._foreach_clamp_min_(norms, 1e-8)
+            torch._foreach_reciprocal_(norms)
+            torch._foreach_mul_(
+                norms, [lr * 0.2 * math.sqrt(updates[i].numel()) for i in idxs])
+            torch._foreach_mul_(g_upd, norms)
     else:
         # Original Muon scaling
         scaling = [math.sqrt(max(1, u.size(-2) / u.size(-1))) for u in updates]
