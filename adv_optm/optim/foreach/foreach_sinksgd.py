@@ -193,9 +193,16 @@ def _foreach_step_matrix(
             torch._foreach_sub_(v_list, 1.0)
             torch._foreach_neg_(v_list)
             torch._foreach_clamp_min_(v_list, 1e-30)
-            torch._foreach_rsqrt_(v_list)
-        vt_row = [v.unsqueeze_(1) for v in vt_row]
-        vt_col = [v.unsqueeze_(0) for v in vt_col]
+        # Keep the RAW (1 - mean(buf^2)) denominators for the geometric_wd
+        # scaler: foreach_get_sinkhorn_wd_scaler applies its own sqrt (mirroring
+        # get_sinkhorn_wd_scaler, which receives the raw vt from the reference).
+        # An earlier in-place rsqrt here corrupted the wd denominators (their
+        # exponent went from +1/2 to -1/4); only the SNR preconditioning uses
+        # the rsqrt, via separate copies.
+        vt_row = [v.unsqueeze(1) for v in vt_row]
+        vt_col = [v.unsqueeze(0) for v in vt_col]
+        vt_row_pre = torch._foreach_rsqrt(vt_row)
+        vt_col_pre = torch._foreach_rsqrt(vt_col)
 
     # Update momentum buffer
     if momentum != 0:
@@ -220,8 +227,8 @@ def _foreach_step_matrix(
     # SNR conditioning: row/col precondition + atan
     if snr_cond and momentum != 0:
         update_2d = [updates[i].view(updates[i].shape[0], -1) for i, _ in enumerate(params)]
-        torch._foreach_mul_(update_2d, vt_row)
-        torch._foreach_mul_(update_2d, vt_col)
+        torch._foreach_mul_(update_2d, vt_row_pre)
+        torch._foreach_mul_(update_2d, vt_col_pre)
         torch._foreach_atan_(update_2d)
 
     # Apply Sinkhorn to update if not normed_momentum

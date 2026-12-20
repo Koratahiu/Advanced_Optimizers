@@ -301,5 +301,5 @@ def _foreach_rms_adjustment(updates: list, lr: float, rms_rescaling: bool) -> No
             torch._foreach_mul_(g_upd, norms)
     else:
         # Original Muon scaling
-        scaling = [math.sqrt(max(1, u.size(-2) / u.size(-1))) for u in updates]
+        scaling = [lr * math.sqrt(max(1, u.size(-2) / u.size(-1))) for u in updates]
         torch._foreach_mul_(updates, scaling)

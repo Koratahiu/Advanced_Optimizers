@@ -4,6 +4,7 @@ import math
 
 from ...util.scaled_optm import scale_eps
 from ...util.foreach.fh_group import group_by_device_dtype
+from ...util.foreach.fh_cast_util import _foreach_cast_to
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars
 
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
@@ -25,6 +26,10 @@ def foreach_step(self, group: dict) -> None:
         return
 
     grads = [p.grad for p in params]
+
+    # state_precision 'fp32' accumulates in fp32
+    if group.get('state_precision', 'auto') == 'fp32':
+        grads = _foreach_cast_to(grads, [torch.float32] * len(grads))
 
     beta1 = group['betas'][0]
     cwd = group.get('centered_wd', 0.0)
@@ -85,6 +90,8 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
+    normed_mt = group.get('normed_momentum', False)
+
     # Group tensors by (device, dtype) for foreach ops
     grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps)
 
@@ -111,17 +118,23 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         torch._foreach_mul_(g_exp_avg_sqs, beta2)
         torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
 
-        # First moment update
-        if use_mt:
-            torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
-
-        # Compute denom: sqrt(exp_avg_sq) / sbc2 + eps
+        # Compute denom: sqrt(exp_avg_sq) / sbc2 [+ eps]
         denom = torch._foreach_sqrt(g_exp_avg_sqs)
         if sbc2s is not None:
             torch._foreach_div_(denom, sbc2s)
         if not use_atan2:
             group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             torch._foreach_add_(denom, group_adaptive_eps)
+
+        if normed_mt:
+            if use_atan2:
+                triton_foreach_atan2_(g_grads, denom)
+            else:
+                torch._foreach_div_(g_grads, denom)
+
+        # First moment update (on normalized grads when normed_momentum)
+        if use_mt:
+            torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
 
         # Compute updates (unscaled)
         if use_mt:
@@ -132,10 +145,13 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         else:
             updates = torch._foreach_clone(g_grads)
 
-        if use_atan2:
-            triton_foreach_atan2_(updates, denom)
-        else:
-            torch._foreach_div_(updates, denom)
+        # Adaptive scaling of the update: skipped when the grads were already
+        # normalized above
+        if not normed_mt:
+            if use_atan2:
+                triton_foreach_atan2_(updates, denom)
+            else:
+                torch._foreach_div_(updates, denom)
 
         # Spectral normalization via foreach_scale_update
         if group.get('spectral_normalization', False):
