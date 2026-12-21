@@ -2,6 +2,8 @@ import torch
 
 import math
 
+from ...util import param_update
+from ...util.foreach.fh_cast_util import _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 
@@ -33,6 +35,9 @@ def foreach_step(self, group: dict) -> None:
 
     grads = [p.grad for p in params]
 
+    # state_precision 'fp32' accumulates in fp32
+    grads = _foreach_upcast_grads_for_precision(grads, group)
+
     momentum_buffers = []
     anchors = []
     cwd = group.get('centered_wd', 0.0)
@@ -41,7 +46,6 @@ def foreach_step(self, group: dict) -> None:
         state = self.state[p]
         self._SinkSGD_adv__init_state(p, group)
         momentum_buffers.append(state.get('momentum_buffer', None))
-        state['step'] += 1
 
         # Collect anchor for centered_wd (full mode only in foreach). Keep the
         # list aligned with params: None for params without an anchor (e.g.
@@ -49,6 +53,14 @@ def foreach_step(self, group: dict) -> None:
         # grouping loop below must not skip entries or indices misalign.
         if cwd != 0.0:
             anchors.append(state['anchor_data'] if 'anchor_data' in state else None)
+
+    # Pre-draw SR noise per-param
+    sr_noise = None
+    if self.stochastic_rounding:
+        sr_noise = [
+            param_update._get_random_int_for_sr(p) if p.dtype == torch.bfloat16 else None
+            for p in params
+        ]
 
     # Group anchors by (device, dtype, is_vector) to match the matrix/vector
     # parameter grouping used by the step functions.
@@ -62,7 +74,10 @@ def foreach_step(self, group: dict) -> None:
             anchor_groups[key].append(anchors[i])
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
-                  group['lr'])
+                  group['lr'], sr_noise)
+
+    for p in params:
+        self.state[p]['step'] += 1
 
 
 @torch.no_grad()
@@ -74,6 +89,7 @@ def _foreach_step(
     momentum_buffers,
     anchor_groups,
     lr,
+    sr_noise=None,
 ) -> None:
     momentum = group['momentum']
     normed_mt = group.get('normed_momentum', False)
@@ -91,25 +107,27 @@ def _foreach_step(
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     # Group tensors by (device, dtype) for foreach ops
-    grouped = group_by_device_dtype(params, grads, momentum_buffers)
+    grouped = group_by_device_dtype(params, grads, momentum_buffers, sr_noise)
 
-    for (g_params, g_grads, g_momentum_buffers) in grouped.values():
+    for (g_params, g_grads, g_momentum_buffers, g_sr_noise) in grouped.values():
         if len(g_params) == 0:
             continue
 
         # Separate vector and matrix params
-        vec_params, vec_grads, vec_mbufs = [], [], []
-        mat_params, mat_grads, mat_mbufs = [], [], []
-        for p, g, mbuf in zip(g_params, g_grads, g_momentum_buffers):
+        vec_params, vec_grads, vec_mbufs, vec_sr = [], [], [], []
+        mat_params, mat_grads, mat_mbufs, mat_sr = [], [], [], []
+        for p, g, mbuf, sn in zip(g_params, g_grads, g_momentum_buffers, g_sr_noise):
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if is_vector:
                 vec_params.append(p)
                 vec_grads.append(g)
                 vec_mbufs.append(mbuf)
+                vec_sr.append(sn)
             else:
                 mat_params.append(p)
                 mat_grads.append(g)
                 mat_mbufs.append(mbuf)
+                mat_sr.append(sn)
 
         # Matrix path
         if mat_params:
@@ -125,6 +143,7 @@ def _foreach_step(
                 self, mat_params, group, mat_updates, lr,
                 wd_scaler=mat_wd_scalers,
                 anchors=group_anchors if cwd != 0.0 else None,
+                random_int_tensors=mat_sr,
             )
 
         # Vector path
@@ -141,6 +160,7 @@ def _foreach_step(
                 wd_target=vec_wd_targets,
                 cwd_target=vec_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
+                random_int_tensors=vec_sr,
             )
 
 

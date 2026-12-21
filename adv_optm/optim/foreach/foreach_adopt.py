@@ -3,6 +3,7 @@ import torch
 import math
 
 from ...util.scaled_optm import scale_eps
+from ...util.foreach.fh_cast_util import _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars
 
@@ -27,6 +28,9 @@ def foreach_step(self, group: dict) -> None:
     all_params = params
 
     grads = [p.grad for p in params]
+
+    # state_precision 'fp32' accumulates in fp32
+    grads = _foreach_upcast_grads_for_precision(grads, group)
 
     beta1 = group['betas'][0]
     cwd = group.get('centered_wd', 0.0)

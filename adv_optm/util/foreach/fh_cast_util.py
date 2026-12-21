@@ -29,3 +29,14 @@ def _foreach_cast_to(ts: list[torch.Tensor], dtypes: list[torch.dtype]) -> list[
     for i, x in zip(idx, bufs):
         out[i] = x
     return out
+
+
+def _foreach_upcast_grads_for_precision(
+    grads: list[torch.Tensor], group: dict
+) -> list[torch.Tensor]:
+    """
+    Mirror of ``state_util.upcast_grad_for_precision`` for the foreach paths.
+    """
+    if group.get('state_precision', 'auto') == 'fp32':
+        return _foreach_cast_to(grads, [torch.float32] * len(grads))
+    return grads

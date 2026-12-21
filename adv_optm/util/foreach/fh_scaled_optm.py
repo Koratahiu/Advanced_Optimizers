@@ -4,6 +4,7 @@ from torch import Tensor
 import math
 
 from .. import scaled_optm
+from .fh_cast_util import _foreach_cast_to
 from .triton import triton_foreach_bmm, triton_foreach_mv, triton_foreach_norm, triton_foreach_sum
 
 def foreach_scale_update(
@@ -43,6 +44,9 @@ def foreach_scale_update(
             vec_idx.append(i)
         elif getattr(p, '_is_oft', False):
             oft_idx.append(i)
+        elif u_state is not None and u_state[i] is None:
+            # No spectral state for this param
+            vec_idx.append(i)
         else:
             spec_idx.append(i)
 
@@ -98,9 +102,13 @@ def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr:
     """
     # ord=float('inf') computes the maximum absolute value
     norm = torch._foreach_norm(update, float('inf'))
-    torch._foreach_clamp_min_(norm, 1e-8)
-    torch._foreach_div_(update, norm)
-    torch._foreach_mul_(update, lr)
+    torch._foreach_clamp_min_(norm, 1e-12)
+    lr_list = lr if isinstance(lr, (list, tuple)) else None
+    if lr_list is not None:
+        scales = [l / nm for l, nm in zip(lr_list, norm)]
+    else:
+        scales = [lr / nm for nm in norm]
+    torch._foreach_mul_(update, scales)
     return update
 
 def _foreach_collect_spectral_vars(
@@ -115,8 +123,12 @@ def _foreach_collect_spectral_vars(
     lr_list = lr if isinstance(lr, (list, tuple)) else [lr] * len(params)
     for p, l in zip(params, lr_list):
         state = self.state[p]
-        u_states.append(state['spectral_u'])
-        v_states.append(state['spectral_v'])
+        if 'spectral_u' in state:
+            u_states.append(state['spectral_u'])
+            v_states.append(state['spectral_v'])
+        else:
+            u_states.append(None)
+            v_states.append(None)
         d_out = p.shape[0]
         d_in = p.numel() // d_out
         target_scale = 1 if getattr(p, '_is_lora_A', False) else math.sqrt(d_out / d_in)
@@ -135,6 +147,8 @@ def foreach_spectral_normalization(
     using foreach operations for batched tensor processing.
     """
     n = len(update)
+
+    update = _foreach_cast_to(update, [u.dtype for u in u_state])
 
     d_outs = [u.shape[0] for u in update]
     d_ins = [u.numel() // d_out for u, d_out in zip(update, d_outs)]

@@ -4,6 +4,7 @@ from torch import Tensor
 import math
 
 from ...util import param_update
+from ...util.foreach.fh_cast_util import _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
@@ -30,6 +31,9 @@ def foreach_step(self, group: dict) -> None:
 
     grads = [p.grad for p in params]
 
+    # state_precision 'fp32' accumulates in fp32
+    grads = _foreach_upcast_grads_for_precision(grads, group)
+
     momentum_buffers = []
     anchors = []
     cwd = group.get('centered_wd', 0.0)
@@ -40,7 +44,6 @@ def foreach_step(self, group: dict) -> None:
         momentum = group['momentum']
         if momentum > 0:
             momentum_buffers.append(state['exp_avg'])
-        state['step'] += 1
 
         # Collect anchor for centered_wd (full mode only in foreach). Keep the
         # list aligned with params: None for params without an anchor (e.g.
@@ -95,6 +98,9 @@ def foreach_step(self, group: dict) -> None:
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
                   group['lr'], sr_noise, sso_upd, sso_wd, sso_cwd)
+
+    for p in params:
+        self.state[p]['step'] += 1
 
 
 @torch.no_grad()

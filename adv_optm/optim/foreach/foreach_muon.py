@@ -26,7 +26,7 @@ from ...util.Muon_util import approx_mars
 from ...util.scaled_optm import scale_eps
 from ...util.state_util import get_state
 from ...util import Muon_AuxAdam
-from ...util.foreach.fh_cast_util import _foreach_cast_to
+from ...util.foreach.fh_cast_util import _foreach_cast_to, _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_newton_schulz import foreach_newton_schulz
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
@@ -142,14 +142,13 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
                 f"{p.dim()}D param {tuple(p.shape)})."
             )
 
+    # state_precision 'fp32' upcast
+    grads = _foreach_upcast_grads_for_precision(grads, group)
+
     # MARS-M (per param; mutates grads + last_grad in place, like approx_mars)
     if group.get('approx_mars', False):
         for i in range(len(params)):
             grads[i] = approx_mars(grads[i], states[i]['last_grad'], group['mars_gamma'], beta1)
-
-    # state_precision 'fp32' upcast (factored/bf16_sr/int8_sr are gated out
-    if group.get('state_precision', 'auto') == 'fp32':
-        grads = _foreach_cast_to(grads, [torch.float32] * len(grads))
 
     # OrthoGrad
     grads = _foreach_orthogonalize_gradient(params, grads, group.get('orthogonal_gradient', 'disabled'))
@@ -214,9 +213,7 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         step_scale = lr
 
     if group.get('spectral_normalization', False):
-        u_states = [st['spectral_u'] for st in states]
-        v_states = [st['spectral_v'] for st in states]
-        _, _, spectral_target = _foreach_collect_spectral_vars(self, params, lr)
+        u_states, v_states, spectral_target = _foreach_collect_spectral_vars(self, params, lr)
         ns_outs = foreach_scale_update(params, ns_outs, lr,
                                        u_state=u_states, v_state=v_states,
                                        target_scale=spectral_target)
