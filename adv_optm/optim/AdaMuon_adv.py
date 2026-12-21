@@ -677,7 +677,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
 
         if group.get('spectral_normalization', False):
             # Spectral Normalization
-            scale_update(p, update, lr, state)
+            update = scale_update(p, update, lr, state)
         else:
             # RMS-aligned rescaling
             rms_adjustment(update, group['rms_rescaling'], step_scale)
