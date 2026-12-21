@@ -605,7 +605,7 @@ class Muon_adv(torch.optim.Optimizer):
 
             if group.get('spectral_normalization', False):
                 # Spectral Normalization
-                scale_update(p, update, lr, state)
+                update = scale_update(p, update, lr, state)
             else:
                 # RMS-aligned rescaling
                 rms_adjustment(update, group['rms_rescaling'], lr)
@@ -614,7 +614,6 @@ class Muon_adv(torch.optim.Optimizer):
 
         param_update.apply_parameter_update(self, p, group, update, lr, random_int_tensor=random_int_tensor)
 
-    @torch.no_grad()
     @torch.no_grad()
     def _init_state(self, p, group):
         """Alias for __init_state to support foreach path."""
