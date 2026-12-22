@@ -136,14 +136,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             torch._foreach_add_(denom, group_adaptive_eps)
 
-        # Normalize gradient: g / denom  (or atan2). OUT-OF-PLACE: the
-        # reference computes the normalized grad into a separate denom tensor
-        # (torch.atan2(grad, denom, out=denom) /
-        # torch.div(grad, denom.add_(eps), out=denom)), so p.grad must stay
-        # intact for callers that read grads after the step (grad clipping,
-        # accumulation reuse, hooks). The iterative OrthoGrad above still
-        # mutates grads in place -- the reference's iterative_ortho_project
-        # mutates p.grad too -- so that mutation parity is kept.
+        # Normalize gradient: g / denom  (or atan2)
         if use_atan2:
             g_norm = torch._foreach_clone(g_grads)
             triton_foreach_atan2_(g_norm, denom)
