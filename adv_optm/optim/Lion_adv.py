@@ -2,6 +2,7 @@ import torch
 
 from typing import Tuple, Optional
 
+from .foreach import foreach_lion
 from ..util import param_update
 from ..util.OrthoGrad import _orthogonalize_gradient
 from ..util.factorization_util import _get_effective_shape, _reconstruct_state, _factorize_state, _pack_bools, _unpack_bools
@@ -62,6 +63,10 @@ class Lion_adv(torch.optim.Optimizer):
         spectral_normalization (bool): Enable explicit spectral normalization using power iteration. (default: False)
         compiled_optimizer (bool): Compiles the core step function using torch.compile
             for faster execution. (default: False)
+        foreach (bool): If True, uses foreach/multi-tensor operations (torch._foreach_*
+            + fused Triton kernels) for the step. Only a subset of features is
+            supported (state_precision 'auto'/'fp32', centered_wd mode 'full').
+            (default: False)
     """
 
     def __init__(
@@ -94,6 +99,8 @@ class Lion_adv(torch.optim.Optimizer):
         vector_reshape: bool = False,
         # torch.compile
         compiled_optimizer: bool = False,
+        # Foreach/multi-tensor step (torch._foreach_* + fused Triton kernels)
+        foreach: bool = False,
     ):
         if not lr > 0.0:
             raise ValueError(f"Learning rate must be > 0.0, but got {lr}")
@@ -111,6 +118,26 @@ class Lion_adv(torch.optim.Optimizer):
         if nnmf_factor:
             state_precision = "factored"
 
+        # Foreach mode only supports a subset of features (designed for small matrices)
+        if foreach:
+            _foreach_unsupported = []
+            if state_precision not in ("auto", "fp32"):
+                _foreach_unsupported.append(f"state_precision='{state_precision}'")
+            if nnmf_factor or state_precision == "factored":
+                _foreach_unsupported.append("nnmf_factor / factored state")
+            if vector_reshape:
+                _foreach_unsupported.append("vector_reshape")
+            if centered_wd != 0.0 and centered_wd_mode != 'full':
+                _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
+            if compiled_optimizer:
+                _foreach_unsupported.append("compiled_optimizer")
+            if _foreach_unsupported:
+                raise ValueError(
+                    f"foreach=True does not support the following features: {', '.join(_foreach_unsupported)}. "
+                    "Foreach is intended for small-matrix training and does not implement "
+                    "memory-saving or advanced features."
+                )
+
         defaults = dict(
             lr=lr,
             betas=betas,
@@ -127,7 +154,8 @@ class Lion_adv(torch.optim.Optimizer):
             state_precision=state_precision,
             centered_wd= centered_wd,
             centered_wd_mode= centered_wd_mode,
-            compiled_optimizer=compiled_optimizer
+            compiled_optimizer=compiled_optimizer,
+            foreach=foreach,
         )
         self.stochastic_rounding = stochastic_rounding
         self._init_lr = lr if lr > 0 else 1
@@ -334,8 +362,11 @@ class Lion_adv(torch.optim.Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
-            for i, p in enumerate(group["params"]):
-                if p.grad is not None:
-                    self.step_parameter(p, group, i)
+            if group.get('foreach', False):
+                foreach_lion.foreach_step(self, group)
+            else:
+                for i, p in enumerate(group["params"]):
+                    if p.grad is not None:
+                        self.step_parameter(p, group, i)
 
         return loss
