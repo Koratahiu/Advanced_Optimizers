@@ -121,9 +121,11 @@ def foreach_step(self, group: dict) -> None:
     # apply_parameter_update). foreach batches per device/dtype group, so
     # drawing lazily would consume the generator in a different order.
     sso = group.get('stochastic_sign', False)
-    sr_noise = []
-    sso_upd = []
+    sr_noise = None
+    sso_upd = None
     if self.stochastic_rounding or sso:
+        sr_noise = []
+        sso_upd = []
         for p in params:
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if sso and not is_vector:
