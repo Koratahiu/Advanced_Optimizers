@@ -227,7 +227,7 @@ class Muon_adv(torch.optim.Optimizer):
                 # interleaved with param SR draws in group order; the foreach
                 # path pre-draws SR noise batched and cannot mirror that order.
                 _foreach_unsupported.append(f"adam_state_precision='{adam_state_precision}'")
-            if centered_wd != 0.0 and centered_wd_mode != 'full':
+            if centered_wd != 0.0 and centered_wd_mode not in ('full', 'float8'):
                 _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
             if compiled_optimizer:
                 _foreach_unsupported.append("compiled_optimizer")

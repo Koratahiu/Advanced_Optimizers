@@ -2,7 +2,7 @@ import torch
 import math
 
 from .fh_cast_util import _foreach_cast_to
-from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_sum
+from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_prodsum, triton_foreach_sum
 
 # foreach version of adv_optm\util\OrthoGrad.py
 
@@ -105,10 +105,10 @@ def _foreach_per_row_ortho_project_matrix(
     torch._foreach_clamp_min_(target_norm, norm_lb)
 
     # Per-row projection: g_i = g_i - (p_i * <p_i, g_i> / ||p_i||^2)
-    w_sq = torch._foreach_mul(params_2d, params_2d)
-    p_norm_sq = triton_foreach_sum(w_sq, dim=1, keepdim=True)
+    # Fused product-sum reductions: ||p||^2 and <p, g>
+    p_norm_sq = triton_foreach_prodsum(params_2d, None, dim=1, keepdim=True)
     torch._foreach_add_(p_norm_sq, 1e-30)
-    dots = triton_foreach_sum(torch._foreach_mul(params_2d, grads_2d), dim=1, keepdim=True)
+    dots = triton_foreach_prodsum(params_2d, grads_2d, dim=1, keepdim=True)
     projs = torch._foreach_div(dots, p_norm_sq)
     torch._foreach_addcmul_(grads_2d, projs, params_2d, value=-1.0)
 
@@ -200,13 +200,11 @@ def _foreach_iterative_ortho_project_matrix(
         g = [grads_2d[i] for i in idx]
         adim = 1 - dim
 
-        # Pre-compute per-tensor norm-squared along each dim
-        w_sq = torch._foreach_mul(w, w)
-        p_norm_sq_dim = triton_foreach_sum(w_sq, dim=dim, keepdim=True)
+        # Pre-compute per-tensor norm-squared along each dim 
+        p_norm_sq_dim = triton_foreach_prodsum(w, None, dim=dim, keepdim=True)
         torch._foreach_add_(p_norm_sq_dim, 1e-30)
-        p_norm_sq_adim = triton_foreach_sum(w_sq, dim=adim, keepdim=True)
+        p_norm_sq_adim = triton_foreach_prodsum(w, None, dim=adim, keepdim=True)
         torch._foreach_add_(p_norm_sq_adim, 1e-30)
-        del w_sq
         norm_lb_dim = [1.0 / math.sqrt(x.shape[dim]) for x in w]
         norm_lb_adim = [1.0 / math.sqrt(x.shape[adim]) for x in w]
         target_norm_dim = triton_foreach_norm(g, dim=dim, keepdim=True)
@@ -216,7 +214,7 @@ def _foreach_iterative_ortho_project_matrix(
 
         for _ in range(iters):
             # First dimension
-            dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=dim, keepdim=True)
+            dots = triton_foreach_prodsum(w, g, dim=dim, keepdim=True)
             projs = torch._foreach_div_(dots, p_norm_sq_dim)
             torch._foreach_addcmul_(g, projs, w, value=-1.01)
             g_norms = triton_foreach_norm(g, dim=dim, keepdim=True)
@@ -225,7 +223,7 @@ def _foreach_iterative_ortho_project_matrix(
             torch._foreach_div_(g, g_norms)
 
             # Second dimension
-            dots = triton_foreach_sum(torch._foreach_mul(w, g), dim=adim, keepdim=True)
+            dots = triton_foreach_prodsum(w, g, dim=adim, keepdim=True)
             projs = torch._foreach_div_(dots, p_norm_sq_adim)
             torch._foreach_addcmul_(g, projs, w, value=-1.01)
             g_norms = triton_foreach_norm(g, dim=adim, keepdim=True)
@@ -267,14 +265,13 @@ def foreach_flattened_ortho_project(
     projs = torch._foreach_div_(dots, w_norm_sq)
     # Compute ||g||
     g_norms = torch._foreach_norm(g, 2)
-    # g_orth = g - w * proj
-    w_projs = torch._foreach_mul(w, projs)
+    # g_orth = g - w * proj (fused addcmul -- no full-size w*proj intermediate
     if inplace:
-        # Modify g in-place: g <- g - w * proj
-        torch._foreach_sub_(g, w_projs)
+        torch._foreach_addcmul_(g, w, projs, value=-1.0)
         g_orth = g
     else:
-        g_orth = torch._foreach_sub(g, w_projs)
+        g_orth = torch._foreach_clone(g)
+        torch._foreach_addcmul_(g_orth, w, projs, value=-1.0)
     # Compute ||g_orth|| + 1e-30 using foreach norms
     g_orth_norms = torch._foreach_norm(g_orth, 2)
     torch._foreach_add_(g_orth_norms, 1e-30)

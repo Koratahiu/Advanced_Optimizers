@@ -3,7 +3,7 @@ import torch
 import math
 
 from ...util import param_update
-from ...util.foreach.fh_cast_util import _foreach_upcast_grads_for_precision
+from ...util.foreach.fh_cast_util import _foreach_cast_to, _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 
@@ -47,7 +47,7 @@ def foreach_step(self, group: dict) -> None:
         self._SinkSGD_adv__init_state(p, group)
         momentum_buffers.append(state.get('momentum_buffer', None))
 
-        # Collect anchor for centered_wd (full mode only in foreach). Keep the
+        # Collect anchor for centered_wd (full/float8 modes under foreach). Keep the
         # list aligned with params: None for params without an anchor (e.g.
         # LoRA/OFT params are exempt from centered wd by _init_anchor); the
         # grouping loop below must not skip entries or indices misalign.
@@ -355,8 +355,12 @@ def _foreach_step_vector(
         if cwd > 0 and anchors is not None:
             idxs = [i for i in range(len(params)) if anchors[i] is not None]
             if idxs:
-                deltas = torch._foreach_sub([params[i] for i in idxs],
-                                            [anchors[i] for i in idxs])
+                # Dequantize anchors to the param dtype (mirrors the reference's
+                # dequantize_anchor(p, state, group, p.dtype)); float8 anchors
+                # arrive quantized and torch._foreach needs matching dtypes.
+                anc = _foreach_cast_to([anchors[i] for i in idxs],
+                                       [params[i].dtype for i in idxs])
+                deltas = torch._foreach_sub([params[i] for i in idxs], anc)
                 sub = foreach_get_signsgd_wd_target(deltas, denom=denom)
                 cwd_targets = [None] * len(params)
                 for j, i in enumerate(idxs):

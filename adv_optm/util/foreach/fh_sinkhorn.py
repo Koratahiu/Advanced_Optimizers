@@ -4,7 +4,16 @@ from torch import Tensor
 
 from .. import scaled_optm
 from .fh_cast_util import _foreach_cast_to
-from .triton import triton_foreach_atan2_, triton_foreach_bmm, triton_foreach_mean, triton_foreach_norm, triton_foreach_sum, oft_sinkhorn_single, oft_sinkhorn_supported
+from .triton import (
+    triton_foreach_atan2_,
+    triton_foreach_bmm,
+    triton_foreach_mean,
+    triton_foreach_norm,
+    triton_foreach_prodsum,
+    triton_foreach_sum,
+    oft_sinkhorn_single,
+    oft_sinkhorn_supported,
+)
 
 # foreach version of adv_optm\util\sinkhorn.py
 
@@ -39,6 +48,24 @@ def _foreach_sum_by_dims(
     for dval in sorted(set(dims)):
         idx = [j for j, d in enumerate(dims) if d == dval]
         sub = triton_foreach_sum([ts[j] for j in idx], dim=dval, keepdim=keepdim)
+        for j, v in zip(idx, sub):
+            results[j] = v
+    return results
+
+
+def _foreach_prodsum_by_dims(
+    ts: list[Tensor],
+    ys: list[Tensor],
+    dims: list[int],
+    keepdim: bool = True,
+) -> list[Tensor]:
+    """triton_foreach_prodsum grouped by per-tensor dim value (dims[j] may differ
+    per tensor). Fused sum(x*y, dim)."""
+    results: list[Tensor] = [None] * len(ts)
+    for dval in sorted(set(dims)):
+        idx = [j for j, d in enumerate(dims) if d == dval]
+        sub = triton_foreach_prodsum([ts[j] for j in idx], [ys[j] for j in idx],
+                                     dim=dval, keepdim=keepdim)
         for j, v in zip(idx, sub):
             results[j] = v
     return results
@@ -167,8 +194,8 @@ def _foreach_ortho_project_matrix(
     torch._foreach_clamp_min_(target_norm, 1e-8)
 
     # Project: g_orth = g - (p * <p, g> / ||p||^2)
-    p_dot_g = torch._foreach_mul(params, grads)
-    dots = _foreach_sum_by_dims(p_dot_g, dims)
+    # Fused product-sum reduction for <p, g>
+    dots = _foreach_prodsum_by_dims(params, grads, dims)
     projs = torch._foreach_div_(dots, p_norm_sq)
     torch._foreach_addcmul_(grads, projs, params, value=-1.0)
 
@@ -318,10 +345,10 @@ def _build_oft_blocks(
             Q = torch.zeros_like(Gs[i])
             Q.index_put_((batch_idx, rows, cols), p.view(p.shape[0], -1))
             Qs.append(Q - Q.mT)
-        qq = torch._foreach_mul(Qs, Qs)
-        q_norm_sq = triton_foreach_sum([t.view(t.shape[0], -1) for t in qq], dim=1, keepdim=True)
+        # Fused sum-of-squares per block
+        q_norm_sq = triton_foreach_prodsum(
+            [t.view(t.shape[0], -1) for t in Qs], None, dim=1, keepdim=True)
         torch._foreach_add_(q_norm_sq, 1e-30)
-        del qq
     return Gs, Qs, q_norm_sq
 
 

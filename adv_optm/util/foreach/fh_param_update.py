@@ -94,12 +94,24 @@ def _apply_weight_decay(
             else:
                 torch._foreach_addcmul_(wd_p, wd_target_local, masks, value=-wd_vals)
         else:
+            # addcmul mirrors the reference's p.addcmul_(target, wd, value=-1.0)
+            # and avoids the full-size scaled_targets intermediate. All-float
+            # lists are NOT tensorized: uniform floats use foreach_add_'s
+            # alpha -- bitwise-equal to the reference's float-wd
+            # p.add_(target, alpha=-wd) (verified all shapes; the old
+            # mul-then-add double-rounds and is 1-2 ulp off the reference);
+            # non-uniform floats (e.g. geometric-wd per-param scalers) keep
+            # the old mul-then-add path.
             if isinstance(wd_vals, Tensor):
-                scaled_targets = torch._foreach_mul(wd_target_local, -wd_vals)
-                torch._foreach_add_(wd_p, scaled_targets)
+                torch._foreach_addcmul_(wd_p, wd_target_local, [wd_vals], value=-1.0)
             elif isinstance(wd_vals, (list, tuple)):
-                scaled_targets = torch._foreach_mul(wd_target_local, wd_vals)
-                torch._foreach_add_(wd_p, scaled_targets, alpha=-1.0)
+                if all(isinstance(v, Tensor) for v in wd_vals):
+                    torch._foreach_addcmul_(wd_p, wd_target_local, wd_vals, value=-1.0)
+                elif len(set(wd_vals)) == 1 and isinstance(wd_vals[0], float):
+                    torch._foreach_add_(wd_p, wd_target_local, alpha=-wd_vals[0])
+                else:
+                    scaled_targets = torch._foreach_mul(wd_target_local, wd_vals)
+                    torch._foreach_add_(wd_p, scaled_targets, alpha=-1.0)
             else:
                 torch._foreach_add_(wd_p, wd_target_local, alpha=-wd_vals)
 
@@ -134,7 +146,8 @@ def _apply_weight_decay(
         if cwd_target is not None:
             decay_target = cwd_target
         else:
-            anchor = anchors
+            # Dequantize anchors to the compute dtype
+            anchor = _foreach_cast_to(list(anchors), [t.dtype for t in cwd_p])
             decay_target = torch._foreach_sub(cwd_p, anchor)
 
         del anchors
@@ -157,12 +170,21 @@ def _apply_weight_decay(
             else:
                 torch._foreach_addcmul_(cwd_p, decay_target, masks, value=-cwd_vals)
         else:
+            # addcmul mirrors the reference's p.addcmul_(decay_target, cwd,
+            # value=-1.0) and avoids the full-size scaled_targets intermediate
+            # (uniform float cwd -> alpha-form add, bitwise-equal to the
+            # reference's p.add_(target, alpha=-cwd); non-uniform floats keep
+            # the old mul-then-add path)
             if isinstance(cwd_vals, torch.Tensor):
-                scaled_targets = torch._foreach_mul(decay_target, -cwd_vals)
-                torch._foreach_add_(cwd_p, scaled_targets)
+                torch._foreach_addcmul_(cwd_p, decay_target, [cwd_vals], value=-1.0)
             elif isinstance(cwd_vals, (list, tuple)):
-                scaled_targets = torch._foreach_mul(decay_target, cwd_vals)
-                torch._foreach_add_(cwd_p, scaled_targets, alpha=-1.0)
+                if all(isinstance(v, torch.Tensor) for v in cwd_vals):
+                    torch._foreach_addcmul_(cwd_p, decay_target, cwd_vals, value=-1.0)
+                elif len(set(cwd_vals)) == 1 and isinstance(cwd_vals[0], float):
+                    torch._foreach_add_(cwd_p, decay_target, alpha=-cwd_vals[0])
+                else:
+                    scaled_targets = torch._foreach_mul(decay_target, cwd_vals)
+                    torch._foreach_add_(cwd_p, scaled_targets, alpha=-1.0)
             else:
                 torch._foreach_add_(cwd_p, decay_target, alpha=-cwd_vals)
 

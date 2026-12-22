@@ -65,7 +65,7 @@ class Lion_adv(torch.optim.Optimizer):
             for faster execution. (default: False)
         foreach (bool): If True, uses foreach/multi-tensor operations (torch._foreach_*
             + fused Triton kernels) for the step. Only a subset of features is
-            supported (state_precision 'auto'/'fp32', centered_wd mode 'full').
+            supported (state_precision 'auto'/'fp32', centered_wd mode 'full'/'float8').
             (default: False)
     """
 
@@ -127,7 +127,7 @@ class Lion_adv(torch.optim.Optimizer):
                 _foreach_unsupported.append("nnmf_factor / factored state")
             if vector_reshape:
                 _foreach_unsupported.append("vector_reshape")
-            if centered_wd != 0.0 and centered_wd_mode != 'full':
+            if centered_wd != 0.0 and centered_wd_mode not in ('full', 'float8'):
                 _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
             if compiled_optimizer:
                 _foreach_unsupported.append("compiled_optimizer")
