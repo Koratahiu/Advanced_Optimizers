@@ -134,14 +134,16 @@ def _foreach_sinkhorn_matrix(
         norm_lb_dims.append(1 / math.sqrt(g_i.shape[dim_i]))
         norm_lb_adims.append(1 / math.sqrt(g_i.shape[1 - dim_i]))
 
-    # Pre-compute per-tensor norm-squared along each dim for ortho projection
+    # Pre-compute per-tensor norm-squared along each dim for ortho projection.
+    # Fused product-sum: never materializes the full-size w*w temp. The product
+    # rounds in the input dtype and accumulates in fp32, matching the reference
+    # sum(p * p, dim) (mul->sum) up to <=1 ulp FMA contraction on fp32
+    # column-class reductions (fh_prodsum docstring).
     if ortho_project and w[0] is not None:
-        w_sq = torch._foreach_mul(w, w)
-        p_norm_sq_dim = _foreach_sum_by_dims(w_sq, dims)
+        p_norm_sq_dim = _foreach_prodsum_by_dims(w, w, dims)
         torch._foreach_add_(p_norm_sq_dim, 1e-30)
-        p_norm_sq_adim = _foreach_sum_by_dims(w_sq, [1 - d for d in dims])
+        p_norm_sq_adim = _foreach_prodsum_by_dims(w, w, [1 - d for d in dims])
         torch._foreach_add_(p_norm_sq_adim, 1e-30)
-        del w_sq
     else:
         p_norm_sq_dim = None
         p_norm_sq_adim = None

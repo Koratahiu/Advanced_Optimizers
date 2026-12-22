@@ -16,7 +16,7 @@ from ...util.foreach.fh_sinkhorn import (
     foreach_get_sinkhorn_wd_scaler,
 )
 from ...util.foreach.fh_signed_util import foreach_get_signsgd_wd_target
-from ...util.foreach.triton import triton_foreach_atan2_, triton_vector_mean
+from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_mean
 
 
 A = 4 / math.pi
@@ -201,12 +201,15 @@ def _foreach_step_matrix(
     vt_row = []
     vt_col = []
     if snr_cond and momentum != 0:
-        # Compute buf^2, then mean along each dim
+        # Compute buf^2, then mean along each dim. The buf^2 temp stays
+        # materialized: the product must round in the buffer dtype for bitwise
+        # parity with the reference (buf_2d_sq.mean(dim=...)) on bf16 buffers.
+        # The per-tensor triton_vector_mean loop becomes two grouped
+        # foreach_mean calls (<=2 launches per dim, same per-row reduction).
         buf_sq = torch._foreach_mul(momentum_buffers, momentum_buffers)
-        for i, b_sq in enumerate(buf_sq):
-            b_sq_2d = b_sq.view(b_sq.shape[0], -1)
-            vt_row.append(triton_vector_mean(b_sq_2d, dim=1))
-            vt_col.append(triton_vector_mean(b_sq_2d, dim=0))
+        buf_sq_2d = [b.view(b.shape[0], -1) for b in buf_sq]
+        vt_row = triton_foreach_mean(buf_sq_2d, dim=1)
+        vt_col = triton_foreach_mean(buf_sq_2d, dim=0)
         del buf_sq
 
         for v_list in (vt_row, vt_col):
@@ -228,21 +231,35 @@ def _foreach_step_matrix(
     if momentum != 0:
         torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
 
-    # Compute update (keep as list for in-place mutation)
+    # Compute update (keep as list for in-place mutation). Under mutate_grads
+    # the (dead) grad buffers are reused as the update scratch instead of a
+    # full-size clone: raw grads are fully consumed by the normed_grads
+    # product / momentum lerp above. Exception: plain nesterov reads grads in
+    # its lerp AFTER the clone, so it keeps the separate buffer.
+    mutate_grads = group.get('mutate_grads', False)
     if momentum != 0:
-        updates = torch._foreach_clone(momentum_buffers)
-        if nesterov and normed_mt:
-            # When normed_momentum is True, scale the normalized gradient
-            # using empirical buffer magnitude (SNR recovery)
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            # normed_grads was computed from the pre-update buffer above
-            torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
-            del normed_grads
-        elif nesterov:
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
+        if mutate_grads and not (nesterov and not normed_mt):
+            updates = grads
+            torch._foreach_copy_(updates, momentum_buffers)
+            if nesterov and normed_mt:
+                # normed_grads was computed from the pre-update buffer above
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
+                del normed_grads
+        else:
+            updates = torch._foreach_clone(momentum_buffers)
+            if nesterov and normed_mt:
+                # When normed_momentum is True, scale the normalized gradient
+                # using empirical buffer magnitude (SNR recovery)
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                # normed_grads was computed from the pre-update buffer above
+                torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
+                del normed_grads
+            elif nesterov:
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
     else:
-        updates = torch._foreach_clone(grads)
+        updates = grads if mutate_grads else torch._foreach_clone(grads)
 
     # SNR conditioning: row/col precondition + atan
     if snr_cond and momentum != 0:
@@ -322,21 +339,33 @@ def _foreach_step_vector(
     if momentum != 0:
         torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
 
-    # Compute update
+    # Compute update. Under mutate_grads the (dead) grad buffers are reused
+    # as the update scratch instead of a full-size clone (plain nesterov keeps
+    # the separate buffer: it reads grads in its lerp after the clone).
+    mutate_grads = group.get('mutate_grads', False)
     if momentum != 0:
-        updates = torch._foreach_clone(momentum_buffers)
-        if nesterov and normed_mt:
-            # When normed_momentum is True, scale the normalized gradient
-            # using empirical buffer magnitude (SNR recovery)
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            # normed_grads was computed from the pre-update buffer above
-            torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
-            del normed_grads
-        elif nesterov:
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
+        if mutate_grads and not (nesterov and not normed_mt):
+            updates = grads
+            torch._foreach_copy_(updates, momentum_buffers)
+            if nesterov and normed_mt:
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                # normed_grads was computed from the pre-update buffer above
+                torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
+                del normed_grads
+        else:
+            updates = torch._foreach_clone(momentum_buffers)
+            if nesterov and normed_mt:
+                # When normed_momentum is True, scale the normalized gradient
+                # using empirical buffer magnitude (SNR recovery)
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                # normed_grads was computed from the pre-update buffer above
+                torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
+                del normed_grads
+            elif nesterov:
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
     else:
-        updates = torch._foreach_clone(grads)
+        updates = grads if mutate_grads else torch._foreach_clone(grads)
 
     # SNR conditioning: atan2 with denom
     if snr_cond and momentum != 0:

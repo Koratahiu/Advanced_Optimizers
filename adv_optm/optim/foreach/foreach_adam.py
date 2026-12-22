@@ -84,6 +84,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     use_bias_correction = group.get('use_bias_correction', True)
     fisher_wd = group.get('fisher_wd', False)
     cwd = group.get('centered_wd', 0.0)
+    mutate_grads = group.get('mutate_grads', False)
 
     # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
@@ -135,14 +136,22 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         if use_mt:
             torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
 
-        # Compute updates (unscaled)
+        # Compute updates (unscaled). With mutate_grads the raw-grad buffers
+        # are reused as the update scratch instead of allocating a full-size
+        # clone: grads are fully consumed by the second-moment / first-moment
+        # updates above. Exception: the nesterov lerp reads grads AFTER the
+        # clone, so nesterov keeps the separate buffer.
         if use_mt:
-            updates = torch._foreach_clone(g_exp_avgs)
-            if nesterov:
-                nv_coef = beta1 if nesterov_coef is None else nesterov_coef
-                torch._foreach_lerp_(updates, g_grads, 1.0 - nv_coef)
+            if mutate_grads and not nesterov:
+                updates = g_grads
+                torch._foreach_copy_(updates, g_exp_avgs)
+            else:
+                updates = torch._foreach_clone(g_exp_avgs)
+                if nesterov:
+                    nv_coef = beta1 if nesterov_coef is None else nesterov_coef
+                    torch._foreach_lerp_(updates, g_grads, 1.0 - nv_coef)
         else:
-            updates = torch._foreach_clone(g_grads)
+            updates = g_grads if mutate_grads else torch._foreach_clone(g_grads)
 
         # Adaptive scaling of the update: skipped when the grads were already
         # normalized above

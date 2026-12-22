@@ -56,6 +56,12 @@ class SinkSGD_adv(torch.optim.Optimizer):
             'int8_sr'. (default: 'auto')
         compiled_optimizer (bool): Compiles the core step function using torch.compile
             for faster execution. (default: False)
+        mutate_grads (bool): Foreach-only opt-in (no effect when foreach=False).
+            When True, the foreach step mutates p.grad in place, reusing the
+            grad buffers as update scratch instead of allocating full-size
+            temporary update tensors -- lowers peak memory. Do not read p.grad
+            after optimizer.step() when enabled. Plain-nesterov (momentum>0)
+            configs still allocate the update temp. (default: False)
     """
 
     def __init__(
@@ -98,6 +104,7 @@ class SinkSGD_adv(torch.optim.Optimizer):
         compiled_optimizer: bool = False,
         # Foreach / multi-tensor
         foreach: bool = False,
+        mutate_grads: bool = False,
     ):
         if not (lr >= 0.0):
             raise ValueError(f"Learning-rate should be >= 0.0. Got {lr}")
@@ -149,6 +156,7 @@ class SinkSGD_adv(torch.optim.Optimizer):
             "state_precision": state_precision,
             "nnmf_factor": nnmf_factor, "vector_reshape": vector_reshape,
             "foreach": foreach,
+            "mutate_grads": mutate_grads,
         }
         self.stochastic_rounding = stochastic_rounding
         self._init_lr = lr if lr > 0 else 1

@@ -90,6 +90,12 @@ class Muon_adv(torch.optim.Optimizer):
         foreach (bool): If True, uses foreach/multi-tensor operations (torch._foreach_*
             and fused Triton kernels) for improved throughput on small matrices.
             Only supports a subset of features. (default: False)
+        mutate_grads (bool): Foreach-only opt-in (no effect when foreach=False).
+            When True, the foreach muon step mutates p.grad in place, reusing
+            the grad buffers as update scratch instead of allocating a
+            full-size temporary -- lowers peak memory. Do not read p.grad after
+            optimizer.step() when enabled. The auxiliary AdamW group step
+            (per-parameter reference helper) ignores this flag. (default: False)
         --- Auxiliary AdamW_adv Parameters (used for 'adam' groups) ---
         adam_betas (tuple[float, float]): Betas for the AdamW optimizer part.
         adam_eps (float): Epsilon for the AdamW optimizer part.
@@ -162,6 +168,7 @@ class Muon_adv(torch.optim.Optimizer):
         compiled_optimizer: bool = False,
         # Foreach/multi-tensor step (torch._foreach_* + fused Triton kernels)
         foreach: bool = False,
+        mutate_grads: bool = False,
         # --- AdamW_adv specific parameters ---
         adam_betas: tuple[float, float] = (0.9, 0.99),
         adam_eps: float | None = 1e-8,
@@ -246,6 +253,7 @@ class Muon_adv(torch.optim.Optimizer):
             "orthogonal_gradient": orthogonal_gradient,
             'compiled_optimizer': compiled_optimizer,
             "foreach": foreach,
+            "mutate_grads": mutate_grads,
             "use_muon": use_muon,
             # States precision (Muon path)
             "state_precision": state_precision,

@@ -107,6 +107,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     fisher_wd = group.get('fisher_wd', False)
     cwd = group.get('centered_wd', 0.0)
     clip_lambda = self.clip_lambda
+    mutate_grads = group.get('mutate_grads', False)
 
     # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
@@ -136,12 +137,19 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             torch._foreach_add_(denom, group_adaptive_eps)
 
-        # Normalize gradient: g / denom  (or atan2)
+        # Normalize gradient: g / denom  (or atan2). With mutate_grads the
+        # normalization runs in-place on the (dead) grad buffers -- raw grads
+        # are fully consumed by the second-moment update above -- instead of
+        # allocating a full-size normalized-grad temp.
         if use_atan2:
-            g_norm = torch._foreach_clone(g_grads)
+            g_norm = g_grads if mutate_grads else torch._foreach_clone(g_grads)
             triton_foreach_atan2_(g_norm, denom)
         else:
-            g_norm = torch._foreach_div(g_grads, denom)
+            if mutate_grads:
+                g_norm = g_grads
+                torch._foreach_div_(g_norm, denom)
+            else:
+                g_norm = torch._foreach_div(g_grads, denom)
             # Clip normalized gradient. Per-parameter: the reference clips with
             # clip_lambda(state['step']) per param, and steps can diverge within
             # a (device, dtype) group when params join it at different times
@@ -161,14 +169,20 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         if use_mt:
             torch._foreach_lerp_(g_exp_avgs, g_norm, 1.0 - beta1)
 
-        # Compute updates
+        # Compute updates. With mutate_grads (and no nesterov -- the nesterov
+        # lerp reads g_norm/grads after the clone) the dead grad buffers are
+        # reused instead of a full-size clone.
         if use_mt:
-            updates = torch._foreach_clone(g_exp_avgs)
-            if nesterov:
-                nv_coef = beta1 if nesterov_coef is None else nesterov_coef
-                torch._foreach_lerp_(updates, g_norm, 1.0 - nv_coef)
+            if mutate_grads and not nesterov:
+                updates = g_grads
+                torch._foreach_copy_(updates, g_exp_avgs)
+            else:
+                updates = torch._foreach_clone(g_exp_avgs)
+                if nesterov:
+                    nv_coef = beta1 if nesterov_coef is None else nesterov_coef
+                    torch._foreach_lerp_(updates, g_norm, 1.0 - nv_coef)
         else:
-            updates = torch._foreach_clone(g_norm)
+            updates = g_norm if mutate_grads else torch._foreach_clone(g_norm)
 
         # Spectral normalization via foreach_scale_update
         if group.get('spectral_normalization', False):

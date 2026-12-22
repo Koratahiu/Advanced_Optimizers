@@ -249,7 +249,12 @@ def _foreach_step_sign(
         torch._foreach_clamp_min_(denom, 1e-30)
         torch._foreach_sqrt_(denom)
 
-    # Compute update (momentum or plain gradient)
+    # Compute update (momentum or plain gradient). Under mutate_grads the
+    # (dead) grad buffers are reused as the update scratch instead of a
+    # full-size clone: raw grads are fully consumed by the normed_grads
+    # product / momentum lerp above. Exception: plain nesterov reads grads
+    # in its lerp AFTER the clone, so it keeps the separate buffer.
+    mutate_grads = group.get('mutate_grads', False)
     if momentum > 0:
         # normed_grads uses the previous buffer (matches the non-foreach path)
         normed_grads = None
@@ -259,14 +264,20 @@ def _foreach_step_sign(
             torch._foreach_mul_(normed_grads, grads)
         # Update the momentum buffer; the update is then computed from the fresh buffer
         torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
-        updates = torch._foreach_clone(momentum_buffers)
-        if nesterov and normed_mt:
-            torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
-        elif nesterov:
-            nv_coef = momentum if nesterov_coef is None else nesterov_coef
-            torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
+        if mutate_grads and not (nesterov and not normed_mt):
+            updates = grads
+            torch._foreach_copy_(updates, momentum_buffers)
+            if nesterov and normed_mt:
+                torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
+        else:
+            updates = torch._foreach_clone(momentum_buffers)
+            if nesterov and normed_mt:
+                torch._foreach_lerp_(updates, normed_grads, 1.0 - nv_coef)
+            elif nesterov:
+                nv_coef = momentum if nesterov_coef is None else nesterov_coef
+                torch._foreach_lerp_(updates, grads, 1.0 - nv_coef)
     else:
-        updates = torch._foreach_clone(grads)
+        updates = grads if mutate_grads else torch._foreach_clone(grads)
 
     # SNR conditioning: atan2 with denom
     if snr_cond and momentum > 0:
