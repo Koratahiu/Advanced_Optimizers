@@ -6,7 +6,7 @@ from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_sum
 
 # foreach version of adv_optm\util\OrthoGrad.py
 
-def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tensor], mode: str) -> torch.Tensor:
+def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tensor], mode: str) -> list[torch.Tensor]:
     """
     Projects the gradient `grad` to be orthogonal to the parameter `p`.
     Supports three modes: 'flattened' (vectorized), 'iterative' (matrix-wise),
@@ -128,6 +128,14 @@ def foreach_iterative_ortho_project(
     """
     Applies iterative alternating orthogonal projection to 2D parameter/gradient matrices
     using torch._foreach ops. Projects along rows and columns sequentially, alternating dimensions.
+
+    ``inplace`` only controls the VECTOR fallback (foreach_flattened_ortho_project).
+    The matrix path ALWAYS mutates ``grads`` in place regardless of this flag,
+    mirroring the reference: OrthoGrad.iterative_ortho_project views ``grad``
+    without a dtype copy and addcmul_/mul_ into it, so the non-foreach path
+    mutates p.grad for every dtype. Do not read ``inplace=False`` as "grads
+    stay untouched" for matrices.
+
     Vector tensors fall back to foreach_flattened_ortho_project.
     """
     vec_params, vec_grads = [], []

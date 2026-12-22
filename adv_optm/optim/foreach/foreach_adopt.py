@@ -136,11 +136,19 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             torch._foreach_add_(denom, group_adaptive_eps)
 
-        # Normalize gradient: g / denom  (or atan2)
+        # Normalize gradient: g / denom  (or atan2). OUT-OF-PLACE: the
+        # reference computes the normalized grad into a separate denom tensor
+        # (torch.atan2(grad, denom, out=denom) /
+        # torch.div(grad, denom.add_(eps), out=denom)), so p.grad must stay
+        # intact for callers that read grads after the step (grad clipping,
+        # accumulation reuse, hooks). The iterative OrthoGrad above still
+        # mutates grads in place -- the reference's iterative_ortho_project
+        # mutates p.grad too -- so that mutation parity is kept.
         if use_atan2:
-            triton_foreach_atan2_(g_grads, denom)
+            g_norm = torch._foreach_clone(g_grads)
+            triton_foreach_atan2_(g_norm, denom)
         else:
-            torch._foreach_div_(g_grads, denom)
+            g_norm = torch._foreach_div(g_grads, denom)
             # Clip normalized gradient. Per-parameter: the reference clips with
             # clip_lambda(state['step']) per param, and steps can diverge within
             # a (device, dtype) group when params join it at different times
@@ -153,21 +161,21 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                 for s in g_steps:
                     cv = clip_lambda(s)
                     clip_vals.append(cv.to(device) if isinstance(cv, torch.Tensor) else torch.tensor(float(cv), device=device))
-                torch._foreach_clamp_min_(g_grads, [-cv for cv in clip_vals])
-                torch._foreach_clamp_max_(g_grads, clip_vals)
+                torch._foreach_clamp_min_(g_norm, [-cv for cv in clip_vals])
+                torch._foreach_clamp_max_(g_norm, clip_vals)
 
         # First moment update: m_t = lerp(m_{t-1}, normalized_grad, 1 - beta1)
         if use_mt:
-            torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
+            torch._foreach_lerp_(g_exp_avgs, g_norm, 1.0 - beta1)
 
         # Compute updates
         if use_mt:
             updates = torch._foreach_clone(g_exp_avgs)
             if nesterov:
                 nv_coef = beta1 if nesterov_coef is None else nesterov_coef
-                torch._foreach_lerp_(updates, g_grads, 1.0 - nv_coef)
+                torch._foreach_lerp_(updates, g_norm, 1.0 - nv_coef)
         else:
-            updates = torch._foreach_clone(g_grads)
+            updates = torch._foreach_clone(g_norm)
 
         # Spectral normalization via foreach_scale_update
         if group.get('spectral_normalization', False):
@@ -194,6 +202,11 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
 
 @torch.no_grad()
 def _foreach_init_vt(state, grad):
+    # Mirrors Adopt_adv.__init_vt's non-factored branch: vt = grad^2 stored
+    # into the (possibly upcast) exp_avg_sq state. The reference routes this
+    # through set_state(..., non_neg=True); that flag is a no-op here because
+    # grad.pow(2) is always non-negative (and the SR state-precision regimes
+    # where non_neg matters are gated off for foreach).
     vt_init = grad.pow(2)
     state['exp_avg_sq'].copy_(vt_init)
     del vt_init
