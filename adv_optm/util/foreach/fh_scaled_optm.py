@@ -104,26 +104,11 @@ def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr:
     norm = torch._foreach_norm(update, float('inf'))
     torch._foreach_clamp_min_(norm, 1e-12)
     lr_list = lr if isinstance(lr, (list, tuple)) else None
-    # Batched scales when every lr is a python float: the per-tensor `l / nm`
-    # loop launches one div kernel per tensor, while the reciprocal chain
-    # collapses to 2 launches AND is bitwise identical to the reference's
-    # scalar/tensor `lr / norm` (CUDA computes reciprocal(n) * scalar in fp32
-    # opmath -- see AGENTS.md; verified bitwise for fp32/fp64/bf16/fp16).
-    # TENSOR lr entries must keep the per-tensor loop: tensor/tensor `/` is a
-    # true division there (the reference does the same), and rec*mul drifts
-    # ~1 ulp -- dangerous on bf16/fp16 paths feeding stochastic rounding.
-    if lr_list is not None and all(isinstance(x, float) for x in lr_list):
-        torch._foreach_reciprocal_(norm)
-        torch._foreach_mul_(norm, list(lr_list))
-        torch._foreach_mul_(update, norm)
-    elif lr_list is None and isinstance(lr, float):
-        torch._foreach_reciprocal_(norm)
-        torch._foreach_mul_(norm, [lr] * len(norm))
-        torch._foreach_mul_(update, norm)
-    elif lr_list is not None:
-        torch._foreach_mul_(update, [l / nm for l, nm in zip(lr_list, norm)])
+    if lr_list is not None:
+        scales = [l / nm for l, nm in zip(lr_list, norm)]
     else:
-        torch._foreach_mul_(update, [lr / nm for nm in norm])
+        scales = [lr / nm for nm in norm]
+    torch._foreach_mul_(update, scales)
     return update
 
 def _foreach_collect_spectral_vars(
