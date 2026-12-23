@@ -137,10 +137,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             torch._foreach_add_(denom, group_adaptive_eps)
 
-        # Normalize gradient: g / denom  (or atan2). With mutate_grads the
-        # normalization runs in-place on the (dead) grad buffers -- raw grads
-        # are fully consumed by the second-moment update above -- instead of
-        # allocating a full-size normalized-grad temp.
+        # Normalize gradient: g / denom  (or atan2)
         if use_atan2:
             g_norm = g_grads if mutate_grads else torch._foreach_clone(g_grads)
             triton_foreach_atan2_(g_norm, denom)

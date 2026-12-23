@@ -249,11 +249,7 @@ def _foreach_step_sign(
         torch._foreach_clamp_min_(denom, 1e-30)
         torch._foreach_sqrt_(denom)
 
-    # Compute update (momentum or plain gradient). Under mutate_grads the
-    # (dead) grad buffers are reused as the update scratch instead of a
-    # full-size clone: raw grads are fully consumed by the normed_grads
-    # product / momentum lerp above. Exception: plain nesterov reads grads
-    # in its lerp AFTER the clone, so it keeps the separate buffer.
+    # Compute update (momentum or plain gradient)
     mutate_grads = group.get('mutate_grads', False)
     if momentum > 0:
         # normed_grads uses the previous buffer (matches the non-foreach path)

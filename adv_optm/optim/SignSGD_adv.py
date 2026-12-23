@@ -61,8 +61,7 @@ class SignSGD_adv(torch.optim.Optimizer):
             When True, the foreach step mutates p.grad in place, reusing the
             grad buffers as update scratch instead of allocating full-size
             temporary update tensors -- lowers peak memory. Do not read p.grad
-            after optimizer.step() when enabled. Plain-nesterov (momentum>0)
-            configs still allocate the update temp. (default: False)
+            after optimizer.step() when enabled. (default: True)
     """
 
     def __init__(
@@ -103,7 +102,7 @@ class SignSGD_adv(torch.optim.Optimizer):
         compiled_optimizer: bool = False,
         # Foreach / multi-tensor
         foreach: bool = False,
-        mutate_grads: bool = False,
+        mutate_grads: bool = True,
     ):
         if not lr > 0.0:
             raise ValueError(f"Learning rate must be > 0.0, but got {lr}")

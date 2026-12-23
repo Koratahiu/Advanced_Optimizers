@@ -136,11 +136,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         if use_mt:
             torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
 
-        # Compute updates (unscaled). With mutate_grads the raw-grad buffers
-        # are reused as the update scratch instead of allocating a full-size
-        # clone: grads are fully consumed by the second-moment / first-moment
-        # updates above. Exception: the nesterov lerp reads grads AFTER the
-        # clone, so nesterov keeps the separate buffer.
+        # Compute updates (unscaled)
         if use_mt:
             if mutate_grads and not nesterov:
                 updates = g_grads

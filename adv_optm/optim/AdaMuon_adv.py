@@ -122,7 +122,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
             the grad buffers as update scratch instead of allocating a
             full-size temporary -- lowers peak memory. Do not read p.grad after
             optimizer.step() when enabled. The auxiliary AdamW group step
-            (per-parameter reference helper) ignores this flag. (default: False)
+            (per-parameter reference helper) ignores this flag. (default: True)
         --- Auxiliary AdamW_adv Parameters (used for 'adam' groups) ---
         adam_betas (tuple[float, float]): Betas for the AdamW optimizer part.
         adam_eps (float): Epsilon for the AdamW optimizer part.
@@ -201,7 +201,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         compiled_optimizer: bool = False,
         # Foreach/multi-tensor step (torch._foreach_* + fused Triton kernels)
         foreach: bool = False,
-        mutate_grads: bool = False,
+        mutate_grads: bool = True,
         # --- AdamW_adv specific parameters ---
         adam_betas: tuple[float, float] = (0.9, 0.99),
         adam_eps: float | None = 1e-8,

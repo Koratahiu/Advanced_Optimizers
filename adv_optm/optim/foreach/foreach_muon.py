@@ -167,8 +167,7 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         g_mts = [mt_bufs[i] for i in idxs]
         g_grads = [grads[i] for i in idxs]
         torch._foreach_lerp_(g_mts, g_grads, 1.0 - beta1)
-        # grads are fully consumed by the momentum lerp: under mutate_grads
-        # they are reused as the update scratch instead of a full-size clone.
+
         if nesterov:
             u = g_grads if mutate_grads else torch._foreach_clone(g_grads)
             torch._foreach_lerp_(u, g_mts, nv_coef)

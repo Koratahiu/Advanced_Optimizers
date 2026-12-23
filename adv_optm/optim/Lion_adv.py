@@ -67,10 +67,6 @@ class Lion_adv(torch.optim.Optimizer):
             + fused Triton kernels) for the step. Only a subset of features is
             supported (state_precision 'auto'/'fp32', centered_wd mode 'full'/'float8').
             (default: False)
-        mutate_grads (bool): Foreach-only opt-in; Lion_adv IGNORES it (the update
-            needs both the raw grads and the previous momentum buffer, so the
-            temporary update tensor is unavoidable). Accepted for API parity
-            with the other optimizers. (default: False)
     """
 
     def __init__(
@@ -104,8 +100,7 @@ class Lion_adv(torch.optim.Optimizer):
         # torch.compile
         compiled_optimizer: bool = False,
         # Foreach/multi-tensor step (torch._foreach_* + fused Triton kernels)
-        foreach: bool = False,
-        mutate_grads: bool = False,
+        foreach: bool = False
     ):
         if not lr > 0.0:
             raise ValueError(f"Learning rate must be > 0.0, but got {lr}")
@@ -161,7 +156,6 @@ class Lion_adv(torch.optim.Optimizer):
             centered_wd_mode= centered_wd_mode,
             compiled_optimizer=compiled_optimizer,
             foreach=foreach,
-            mutate_grads=mutate_grads,
         )
         self.stochastic_rounding = stochastic_rounding
         self._init_lr = lr if lr > 0 else 1

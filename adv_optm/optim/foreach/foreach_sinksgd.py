@@ -231,11 +231,7 @@ def _foreach_step_matrix(
     if momentum != 0:
         torch._foreach_lerp_(momentum_buffers, grads, 1.0 - momentum)
 
-    # Compute update (keep as list for in-place mutation). Under mutate_grads
-    # the (dead) grad buffers are reused as the update scratch instead of a
-    # full-size clone: raw grads are fully consumed by the normed_grads
-    # product / momentum lerp above. Exception: plain nesterov reads grads in
-    # its lerp AFTER the clone, so it keeps the separate buffer.
+    # Compute update (keep as list for in-place mutation)
     mutate_grads = group.get('mutate_grads', False)
     if momentum != 0:
         if mutate_grads and not (nesterov and not normed_mt):
