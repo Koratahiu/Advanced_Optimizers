@@ -71,7 +71,7 @@ def _bmm_gemm_kernel(
     pid_n = tile - pid_m * num_pid_n
 
     # rank-2 offset grids via tl.reshape (numpy-style [:, None] subscripting is
-    # unreliable in Triton 3.9 -- see AGENTS.md).
+    # unreliable in Triton 3.9).
     m2 = tl.reshape(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), (BLOCK_M, 1))
     n2 = tl.reshape(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), (1, BLOCK_N))
     kb = tl.reshape(tl.arange(0, BLOCK_K), (BLOCK_K, 1))
@@ -148,8 +148,7 @@ def _bmm_grouped_gemm_kernel(
 ):
     """Grouped persistent GEMM over a list of pairs with *different* shapes.
 
-    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device (tutorial
-    grouped-GEMM pattern). Per-group meta row (int32, 13 values):
+    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device. Per-group meta row (int32, 13 values):
       B, M, N, K, stride_ab, stride_am, stride_ak,
       stride_bb, stride_bk, stride_bn, stride_cb, stride_cm, stride_cn.
     Tile sizes are constexpr (sized from the max dims across groups); per-group masks
@@ -270,7 +269,7 @@ def _bmm_grouped_gemv_kernel(
                 a = tl.load(a_base + m2 * stride_am + ka * stride_ak,
                             mask=mask_m2 & tl.reshape(offs_k < K, (1, BLOCK_K)), other=0.0)
                 bv = tl.load(b_base + offs_k * stride_bk, mask=offs_k < K, other=0.0)
-                # fp32 products/accumulation (see AGENTS.md: no fp16/bf16 elementwise math)
+                # fp32 products/accumulation (no fp16/bf16 elementwise math)
                 acc += tl.sum(a.to(tl.float32) * bv.to(tl.float32), axis=1)
 
             tl.store(c_ptr + bi.to(tl.int64) * stride_cb + offs_m * stride_cm,

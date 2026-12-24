@@ -13,18 +13,8 @@ Numerics (deliberate, matches the ``mul -> sum`` pattern these kernels replace):
     ``triton_foreach_sum`` over the product tensor (which mirrors torch's CUDA
     sum behavior).
 So ``triton_foreach_prodsum(x, y, dim=d)`` matches
-``triton_foreach_sum(torch._foreach_mul(x, y), dim=d)`` -- no parity drift --
-while never allocating the product tensor. Exactness caveat (same class as the
-fused-atan2 lesson in AGENTS.md): LLVM contracts ``acc += x * y`` into an FMA
-for fp32 COLUMN-class reductions (inner > 1), skipping the intermediate product
-rounding -> <= 1 ulp vs the two-kernel path (the fused form is strictly more
-accurate). Row-class reductions and all fp64/fp16/bf16 inputs match bitwise.
-
-Structure mirrors ``fh_sum.py``: grouped persistent launches (tutorial
-grouped-GEMM pattern, see ``fh_grouped``), one per (dtype, device) bucket split
-into at most two launches (row class + col class); single-tensor lists route to
-the dedicated single-tensor kernels; Triton-incapable inputs fall back to
-``torch.sum(x * y, ...)``.
+``triton_foreach_sum(torch._foreach_mul(x, y), dim=d)``
+while never allocating the product tensor.
 """
 
 from __future__ import annotations

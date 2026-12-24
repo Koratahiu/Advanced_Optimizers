@@ -57,13 +57,13 @@ def _foreach_lion_k_update(
             sgn = torch._foreach_sign(sub)
             absx = torch._foreach_abs(sub)
             torch._foreach_pow_(absx, k - 1.0)
-            num = torch._foreach_mul(sgn, absx)
-            norms = torch._foreach_norm(num, 2)
+            torch._foreach_mul_(sgn, absx)
+            norms = torch._foreach_norm(sgn, 2)
             torch._foreach_clamp_min_(norms, EPS)
-            torch._foreach_div_(num, norms)
-            torch._foreach_mul_(num, [math.sqrt(params[i].numel()) for i in idx])
+            torch._foreach_div_(sgn, norms)
+            torch._foreach_mul_(sgn, [math.sqrt(params[i].numel()) for i in idx])
             for j, i in enumerate(idx):
-                updates[i] = num[j]
+                updates[i] = sgn[j]
     return updates
 
 

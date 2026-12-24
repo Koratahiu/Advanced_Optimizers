@@ -201,16 +201,10 @@ def _foreach_step_matrix(
     vt_row = []
     vt_col = []
     if snr_cond and momentum != 0:
-        # Compute buf^2, then mean along each dim. The buf^2 temp stays
-        # materialized: the product must round in the buffer dtype for bitwise
-        # parity with the reference (buf_2d_sq.mean(dim=...)) on bf16 buffers.
-        # The per-tensor triton_vector_mean loop becomes two grouped
-        # foreach_mean calls (<=2 launches per dim, same per-row reduction).
-        buf_sq = torch._foreach_mul(momentum_buffers, momentum_buffers)
-        buf_sq_2d = [b.view(b.shape[0], -1) for b in buf_sq]
-        vt_row = triton_foreach_mean(buf_sq_2d, dim=1)
-        vt_col = triton_foreach_mean(buf_sq_2d, dim=0)
-        del buf_sq
+        # Fused square-mea: mean(buf^2) along each dim
+        buf_sq_2d = [b.view(b.shape[0], -1) for b in momentum_buffers]
+        vt_row = triton_foreach_mean(buf_sq_2d, dim=1, square=True)
+        vt_col = triton_foreach_mean(buf_sq_2d, dim=0, square=True)
 
         for v_list in (vt_row, vt_col):
             torch._foreach_sub_(v_list, 1.0)

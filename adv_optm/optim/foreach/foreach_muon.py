@@ -4,17 +4,6 @@ Mirrors the per-parameter reference path (``step_parameter`` /
 ``_muon_step_parameter``) while fusing the elementwise ops with
 ``torch._foreach_*`` and the Newton-Schulz iteration with grouped
 ``triton_foreach_baddbmm`` launches (see ``util/foreach/fh_newton_schulz``).
-
-Scope (features gated out of foreach mode at construction): factored/bf16_sr/
-int8_sr state precision, nnmf/vector_reshape, low_rank_ortho, 1-D muon params
-(the reference raises on them anyway), compiled_optimizer, the aux-Adam
-kourkoutas variant and quantized/SR aux-Adam state precision (their in-helper
-RNG draws cannot be interleaved with the batched SR pre-draws).
-
-SR noise and spectral power-iteration init draws are pre-taken in ORIGINAL
-param order (init + anchor + SR draw per param in one loop), mirroring the
-reference's per-param interleaved consumption of the seeded generator --
-see the foreach-signsgd lesson in AGENTS.md.
 """
 
 import math
@@ -31,7 +20,8 @@ from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_newton_schulz import foreach_newton_schulz
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_scaled_optm import _foreach_collect_spectral_vars, foreach_scale_update
-from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_mean
+from ...util.foreach.triton import (triton_foreach_adam_scale_, triton_foreach_atan2_,
+                                   triton_foreach_mean)
 
 # AdaMuon atan2 scaling constant
 A = 4 / math.pi
@@ -200,14 +190,13 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         nbeta2 = beta2 if is_adamuon else group['beta2_normuon']
         neps = group['eps'] if is_adamuon else group['normuon_eps']
         v_list = [st['normuon_v'] for st in states]
-        sq = torch._foreach_mul(ns_outs, ns_outs)
-        msu = triton_foreach_mean(sq, dim=1, dtype=v_list[0].dtype)
+        msu = triton_foreach_mean(ns_outs, dim=1, dtype=v_list[0].dtype, square=True)
         torch._foreach_lerp_(v_list, msu, 1.0 - nbeta2)
         den = torch._foreach_sqrt(v_list)
         torch._foreach_add_(den, [neps] * len(ns_outs))
         torch._foreach_div_(ns_outs, [d.unsqueeze(1) for d in den])
         # free the full-size scratch before the apply peak below
-        del sq, msu, den
+        del msu, den
 
     # AdaMuon second moment + adaptive scaling
     if is_adamuon and not group.get('normuon_variant', False):
@@ -248,9 +237,11 @@ def _foreach_auto_projection(updates: list, params: list, group: dict) -> None:
             sign_idx.append(i)
         elif kp != 2.0:
             u = updates[i]
-            num = u.sign() * u.abs().pow_(kp - 1.0)
+            num = u.abs().pow_(kp - 1.0)
+            sgn = u.sign()
+            sgn.mul_(num)
             den = u.norm(p=kp).pow_(kp - 1.0).clamp_min_(1e-12)
-            updates[i] = num.div_(den)
+            updates[i] = sgn.div_(den)
     if sign_idx:
         torch._foreach_sign_([updates[i] for i in sign_idx])
 
@@ -276,15 +267,33 @@ def _foreach_adamuon_second_moment(self, group: dict, states: list, params: list
         g_upd = [updates[i] for i in idxs]
         torch._foreach_addcmul_(g_vts, g_upd, g_upd, value=1.0 - beta2)
 
-        g_den = torch._foreach_sqrt(g_vts)
-        if group['use_atan2']:
-            # update.atan2_(denom)
-            triton_foreach_atan2_(g_upd, g_den)
+        # fused denom+scale (fh_adam_scale): denom = sqrt(v)/1.0 [+eps], then
+        # update/denom (or atan2)
+        use_atan2 = group['use_atan2']
+        fused = all(
+            u.is_cuda and v.is_cuda and u.is_contiguous()
+            and u.dtype == v.dtype
+            and u.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            for u, v in zip(g_upd, g_vts)
+        )
+        if fused:
+            eps_list = ([0.0] * len(idxs) if use_atan2
+                        else [scale_eps(group['eps'], params[i]) for i in idxs])
+            triton_foreach_adam_scale_(
+                g_upd, g_upd, g_vts,
+                [1.0] * len(idxs), eps_list, [1.0] * len(idxs),
+                use_atan2,
+            )
         else:
-            # denom.sqrt_().add_(adaptive_eps); update.div_(denom).
-            eps_list = [scale_eps(group['eps'], params[i]) for i in idxs]
-            torch._foreach_add_(g_den, eps_list)
-            torch._foreach_div_(g_upd, g_den)
+            g_den = torch._foreach_sqrt(g_vts)
+            if use_atan2:
+                # update.atan2_(denom)
+                triton_foreach_atan2_(g_upd, g_den)
+            else:
+                # denom.sqrt_().add_(adaptive_eps); update.div_(denom).
+                eps_list = [scale_eps(group['eps'], params[i]) for i in idxs]
+                torch._foreach_add_(g_den, eps_list)
+                torch._foreach_div_(g_upd, g_den)
 
 
 @torch.no_grad()

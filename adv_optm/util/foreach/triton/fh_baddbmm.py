@@ -95,7 +95,7 @@ def _baddbmm_gemm_kernel(
     pid_n = tile - pid_m * num_pid_n
 
     # rank-2 offset grids via tl.reshape (numpy-style [:, None] subscripting is
-    # unreliable in Triton 3.9 -- see AGENTS.md).
+    # unreliable in Triton 3.9.
     m2 = tl.reshape(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), (BLOCK_M, 1))
     n2 = tl.reshape(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), (1, BLOCK_N))
     kb = tl.reshape(tl.arange(0, BLOCK_K), (BLOCK_K, 1))
@@ -116,7 +116,7 @@ def _baddbmm_gemm_kernel(
         b_ptrs += BLOCK_K * stride_bk
 
     # Fused epilogue. Cast the input to fp32 before the math: Triton would otherwise
-    # keep bf16/fp16 elementwise math in bf16/fp16 (see AGENTS.md).
+    # keep bf16/fp16 elementwise math in bf16/fp16.
     mask_mn = mask_m & mask_n
     if beta != 0.0:
         c_in_ptrs = (c_in_ptr
@@ -144,8 +144,8 @@ def _baddbmm_grouped_gemm_kernel(
     """Grouped persistent GEMM with fused input epilogue over a list of pairs with
     *different* shapes.
 
-    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device (tutorial
-    grouped-GEMM pattern). Per-group meta row (int32, 16 values):
+    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device.
+    Per-group meta row (int32, 16 values):
       B, M, N, K, stride_ab, stride_am, stride_ak,
       stride_bb, stride_bk, stride_bn, stride_cb, stride_cm, stride_cn,
       stride_ib, stride_im, stride_in.

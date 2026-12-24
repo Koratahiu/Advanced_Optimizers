@@ -72,6 +72,7 @@ def _mean_row_kernel(
     dim_size, stride_row,
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Reduce the contiguous axis (inner == 1). One program per row -> scalar mean."""
     row = tl.program_id(0)
@@ -81,6 +82,11 @@ def _mean_row_kernel(
         offs = off + tl.arange(0, BLOCK)
         m = offs < dim_size
         x = tl.load(base + offs, mask=m, other=0.0)
+        if SQUARE:
+            # fused t*t: square in ACC (fp32 opmath for bf16/fp16 inputs), round to
+            # the storage dtype before accumulating -- bitwise-equal to materializing
+            # the product first (gated by _square_supported)
+            x = (x.to(ACC) * x.to(ACC)).to(x_ptr.dtype.element_ty)
         acc += x.to(ACC)
     r = tl.sum(acc, axis=0) / dim_size
     tl.store(out_ptr + row.to(tl.int64), r.to(out_ptr.dtype.element_ty))
@@ -93,6 +99,7 @@ def _mean_col_kernel(
     stride_outer, stride_dim,
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Reduce a strided axis (inner > 1). One program per (outer-row, inner-block)."""
     pid = tl.program_id(0)
@@ -105,6 +112,9 @@ def _mean_col_kernel(
     acc = tl.zeros((BLOCK_I,), dtype=ACC)
     for d in range(0, dim_size):
         x = tl.load(base + d * stride_dim, mask=mask_i, other=0.0)
+        if SQUARE:
+            # fused t*t (see _mean_row_kernel)
+            x = (x.to(ACC) * x.to(ACC)).to(x_ptr.dtype.element_ty)
         acc += x.to(ACC)
     r = acc / dim_size
     tl.store(out_ptr + o.to(tl.int64) * inner_size + offs_i,
@@ -171,6 +181,7 @@ def _mean_row_grouped_kernel(
     OUT_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Grouped persistent row reduction (inner == 1) over tensors of *different*
     shapes. One fixed grid of NUM_SM CTAs; each CTA walks the group list on device
@@ -198,6 +209,11 @@ def _mean_row_grouped_kernel(
                 offs = off + tl.arange(0, BLOCK)
                 m = offs < dim_size
                 x = tl.load(base + offs, mask=m, other=0.0)
+                if SQUARE:
+                    # fused t*t: square in ACC (fp32 opmath for bf16/fp16 inputs),
+                    # round to the storage dtype before accumulating -- bitwise-equal
+                    # to materializing the product first (see _square_supported)
+                    x = (x.to(ACC) * x.to(ACC)).to(DTYPE)
                 acc += x.to(ACC)
             r = tl.sum(acc, axis=0) / dim_size.to(ACC)
             tl.store(out_ptr + row, r.to(out_ptr.dtype.element_ty))
@@ -215,6 +231,7 @@ def _mean_col_grouped_kernel(
     OUT_DTYPE: tl.constexpr,
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Grouped persistent column reduction (inner > 1) over tensors of *different*
     shapes. Per-group meta row (int32, 3 values): rows, dim_size, inner_size.
@@ -245,6 +262,9 @@ def _mean_col_grouped_kernel(
             acc = tl.zeros((BLOCK_I,), dtype=ACC)
             for d in range(0, dim_size):
                 x = tl.load(base + d * inner_size, mask=mask_i, other=0.0)
+                if SQUARE:
+                    # fused t*t (see _mean_row_grouped_kernel)
+                    x = (x.to(ACC) * x.to(ACC)).to(DTYPE)
                 acc += x.to(ACC)
             r = acc / dim_size.to(ACC)
             tl.store(out_ptr + o * inner_size + offs_i,
@@ -257,18 +277,23 @@ def _mean_col_grouped_kernel(
 # helpers
 
 def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
-            out_shape, out_dtype) -> torch.Tensor:
+            out_shape, out_dtype, square: bool = False) -> torch.Tensor:
     """Single-tensor int-dim launch. Output is written flat as (outer, inner)."""
     out = torch.empty(out_shape, device=x.device, dtype=out_dtype)
     outer = out.numel() // inner_size if inner_size else 0
     acc = _acc_dtype(x.dtype, out_dtype)
+    # fp32 squares are identity-rounded, so the compiler can see through the
+    # .to(DTYPE) and contract acc += x*x into an FMA (skipping the product
+    # rounding) -- disable fusion when squaring; bf16/fp16 round for real and
+    # are immune, but the flag is harmless there
+    kw = {'enable_fp_fusion': False} if square else {}
 
     if inner_size == 1:
         BLOCK = min(1024, triton.next_power_of_2(dim_size))
         num_warps = 8 if BLOCK >= 1024 else 4
         _mean_row_kernel[(outer,)](
             x, out, dim_size, dim_size,
-            BLOCK=BLOCK, ACC=acc, num_warps=num_warps,
+            BLOCK=BLOCK, ACC=acc, SQUARE=square, num_warps=num_warps, **kw,
         )
     else:
         BLOCK_I = min(1024, triton.next_power_of_2(inner_size))
@@ -276,7 +301,7 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
         _mean_col_kernel[(outer * triton.cdiv(inner_size, BLOCK_I),)](
             x, out, dim_size, inner_size,
             dim_size * inner_size, inner_size,
-            BLOCK_I=BLOCK_I, ACC=acc, num_warps=num_warps,
+            BLOCK_I=BLOCK_I, ACC=acc, SQUARE=square, num_warps=num_warps, **kw,
         )
     return out
 
@@ -337,12 +362,30 @@ def _supported(x: torch.Tensor, dtype) -> bool:
     return _triton_ok(x) and (dtype is None or dtype in _TL_DTYPE)
 
 
+def _square_supported(x: torch.Tensor, out_dtype) -> bool:
+    """Whether ``mean(x*x)`` can fuse the square into the mean kernels bitwise.
+
+    The fused kernel squares in the ACC dtype and rounds to the storage dtype
+    before accumulating. torch computes ``t * t`` in fp32 opmath (fp32/bf16/fp16)
+    or fp64 (fp64). bf16/fp16 products are exact in both fp32 and fp64, fp64
+    products are exact in fp64 ACC, fp32 products are exact in fp32 ACC -- so
+    the only broken case is fp32 input with fp64 accumulation (the kernel would
+    square in fp64 instead of torch's fp32 opmath).
+    """
+    if x.dtype not in _TL_DTYPE:
+        return False
+    if x.dtype == torch.float32 and out_dtype == torch.float64:
+        return False
+    return True
+
+
 def _grouped_mean(
     tensors: list[torch.Tensor],
     members: list[int],
     dim: int,
     out_dtype,
     keepdim: bool,
+    square: bool = False,
 ) -> dict[int, torch.Tensor]:
     """Grouped persistent mean over tensors that may have *different* shapes
     (same input dtype/device, contiguous, non-empty reduction). Two launches at most
@@ -365,6 +408,9 @@ def _grouped_mean(
 
     row_members = [r for r in resolved if r[3] == 1]
     col_members = [r for r in resolved if r[3] > 1]
+    # see _launch: fp32 squares are identity-rounded, so the compiler can contract
+    # acc += x*x into an FMA -- disable fusion when squaring
+    kw = {'enable_fp_fusion': False} if square else {}
 
     if row_members:
         idx = [r[0] for r in row_members]
@@ -375,8 +421,8 @@ def _grouped_mean(
         _mean_row_grouped_kernel[(num_sms(device),)](
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype, OUT_DTYPE=_TL_DTYPE[out_dtype],
-            BLOCK=BLOCK, ACC=acc,
-            num_warps=8 if BLOCK >= 1024 else 4,
+            BLOCK=BLOCK, ACC=acc, SQUARE=square,
+            num_warps=8 if BLOCK >= 1024 else 4, **kw,
         )
 
     if col_members:
@@ -388,8 +434,8 @@ def _grouped_mean(
         _mean_col_grouped_kernel[(num_sms(device),)](
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype, OUT_DTYPE=_TL_DTYPE[out_dtype],
-            BLOCK_I=BLOCK_I, ACC=acc,
-            num_warps=8 if BLOCK_I >= 1024 else 4,
+            BLOCK_I=BLOCK_I, ACC=acc, SQUARE=square,
+            num_warps=8 if BLOCK_I >= 1024 else 4, **kw,
         )
 
     return {i: (outs[i] if keepdim else outs[i].squeeze(r[1]))
@@ -403,18 +449,28 @@ def triton_vector_mean(
     dim: int | None = None,
     keepdim: bool = False,
     dtype: torch.dtype | None = None,
+    square: bool = False,
 ) -> torch.Tensor:
     """
     ``torch.mean`` with a fused Triton reduction (dim-aware, foreach-friendly).
 
     ``dim=None`` computes the global mean (like ``torch._foreach_mean`` for one tensor);
     with ``keepdim=True`` the scalar is reshaped to all-ones shape (torch semantics).
+    ``square=True`` folds ``x * x`` into the reduction (no full-size product temp);
+    the kernel squares in the ACC dtype and rounds to the storage dtype before
+    accumulating, bitwise-equal to ``torch.mean(x * x, ...)`` whenever
+    ``_square_supported`` holds (it gates the one mismatching case: fp32 in + fp64 acc).
     Falls back to ``torch.mean`` for CPU /
     non-contiguous / non-float inputs, tuple dims, 0-dim tensors, empty reductions, and
     unsupported ``dtype`` values.
     """
     if not _supported(x, dtype):
         return torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)
+    if square:
+        out_dtype = dtype if dtype is not None else x.dtype
+        if (dim is None or isinstance(dim, (tuple, list)) or x.dim() == 0
+                or not _square_supported(x, out_dtype)):
+            return torch.mean(x * x, dim=dim, keepdim=keepdim, dtype=dtype)
     if dim is None:
         if x.dim() == 0 or x.numel() == 0:
             return torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)
@@ -430,10 +486,10 @@ def triton_vector_mean(
 
     d, dim_size, inner_size = _resolve_dim(x, dim)
     if dim_size == 0 or inner_size == 0:
-        return torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)
+        return torch.mean(x * x if square else x, dim=dim, keepdim=keepdim, dtype=dtype)
 
     out_dtype = dtype if dtype is not None else x.dtype
-    out = _launch(x, d, dim_size, inner_size, _out_shape(x, d), out_dtype)
+    out = _launch(x, d, dim_size, inner_size, _out_shape(x, d), out_dtype, square=square)
     return out if keepdim else out.squeeze(d)
 
 
@@ -442,6 +498,7 @@ def triton_foreach_mean(
     dim: int | None = None,
     keepdim: bool = False,
     dtype: torch.dtype | None = None,
+    square: bool = False,
 ) -> list[torch.Tensor]:
     """
     ``torch._foreach_mean``-style list API with optional ``dim`` / ``keepdim`` / ``dtype``.
@@ -452,23 +509,29 @@ def triton_foreach_mean(
     Global means (``dim=None``) of differently sized tensors fuse into two launches
     via the numel-table kernels. Single-element lists (and single-member buckets)
     route to ``triton_vector_mean``; tensors Triton cannot handle fall back to
-    ``torch.mean``.
+    ``torch.mean``. ``square=True`` folds ``t * t`` into the reduction (no full-size
+    product temp; bitwise per ``_square_supported``, others fall back to
+    ``torch.mean(t * t, ...)``).
     """
     if not tensors:
         return []
     if len(tensors) == 1:
         # single tensor: original fn (routes to torch.mean itself)
-        return [triton_vector_mean(tensors[0], dim=dim, keepdim=keepdim, dtype=dtype)]
+        return [triton_vector_mean(tensors[0], dim=dim, keepdim=keepdim, dtype=dtype,
+                                   square=square)]
+
+    def _fb(t: torch.Tensor) -> torch.Tensor:
+        return torch.mean(t * t if square else t, dim=dim, keepdim=keepdim, dtype=dtype)
 
     if isinstance(dim, (tuple, list)) or any(not _supported(t, dtype) for t in tensors):
-        return [torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype) for t in tensors]
+        return [_fb(t) for t in tensors]
 
     results: list[torch.Tensor] = [None] * len(tensors)
 
     if dim is None:
         # global mean: numel-table path handles differing shapes/sizes natively
-        if any(t.dim() == 0 or t.numel() == 0 for t in tensors):
-            return [torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype) for t in tensors]
+        if square or any(t.dim() == 0 or t.numel() == 0 for t in tensors):
+            return [_fb(t) for t in tensors]
         groups: dict = {}
         for i, t in enumerate(tensors):
             groups.setdefault((t.dtype, t.device), []).append(i)
@@ -490,12 +553,15 @@ def triton_foreach_mean(
     buckets: dict = {}
     for i, t in enumerate(tensors):
         if t.dim() == 0:
-            results[i] = torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype)
+            results[i] = _fb(t)
             continue
         # raises IndexError like torch.mean for out-of-range dims
         _, dim_size, inner_size = _resolve_dim(t, dim)
         if dim_size == 0 or inner_size == 0:
-            results[i] = torch.mean(t, dim=dim, keepdim=keepdim, dtype=dtype)
+            results[i] = _fb(t)
+            continue
+        if square and not _square_supported(t, dtype if dtype is not None else t.dtype):
+            results[i] = _fb(t)
             continue
         buckets.setdefault((t.dtype, t.device), []).append(i)
 
@@ -503,9 +569,11 @@ def triton_foreach_mean(
         if len(members) == 1:
             i = members[0]
             results[i] = triton_vector_mean(tensors[i], dim=dim,
-                                            keepdim=keepdim, dtype=dtype)
+                                            keepdim=keepdim, dtype=dtype,
+                                            square=square)
             continue
         out_dtype = dtype if dtype is not None else tensors[members[0]].dtype
-        for i, r in _grouped_mean(tensors, members, dim, out_dtype, keepdim).items():
+        for i, r in _grouped_mean(tensors, members, dim, out_dtype, keepdim,
+                                  square=square).items():
             results[i] = r
     return results

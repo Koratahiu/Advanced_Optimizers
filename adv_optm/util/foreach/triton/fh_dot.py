@@ -10,7 +10,7 @@ Supported:
     a copy
   * fp16 / bf16 / fp32 / fp64 inputs:
       - fp16/bf16/fp32: operands are cast to fp32 before the product and accumulated
-        in fp32, matching torch's CUDA dot behavior (see AGENTS.md -- Triton does
+        in fp32, matching torch's CUDA dot behavior (Triton does
         not auto-promote low-precision elementwise math)
       - fp64 accumulates in fp64
   * foreach fusion: every list -- same length or not -- is dotted with grouped
@@ -68,7 +68,7 @@ def _dot_kernel(
         y = tl.load(y_ptr + o * stride_y, mask=m, other=0.0)
         # cast to fp32 (or fp64) before the multiply: Triton would otherwise compute
         # bf16*bf16 in bf16, while torch/cuBLAS accumulates dots of low-precision
-        # tensors in the wider dtype (see AGENTS.md).
+        # tensors in the wider dtype.
         acc += x.to(ACC) * y.to(ACC)
     r = tl.sum(acc, axis=0)
     tl.store(out_ptr, r.to(out_ptr.dtype.element_ty))
@@ -111,7 +111,7 @@ def _dot_grouped_kernel(
                 m = o < n
                 x = tl.load(x_ptr + o * stride_x, mask=m, other=0.0)
                 y = tl.load(y_ptr + o * stride_y, mask=m, other=0.0)
-                # fp32 (or fp64) products/accumulation (see AGENTS.md)
+                # fp32 (or fp64) products/accumulation
                 acc += x.to(ACC) * y.to(ACC)
             r = tl.sum(acc, axis=0)
             tl.store(out_ptr, r.to(out_ptr.dtype.element_ty))

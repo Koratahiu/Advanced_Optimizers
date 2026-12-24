@@ -9,7 +9,7 @@ Supported:
     (transposed weights, as used by the spectral power iteration in the scaled
     optimizers) work without materializing a copy
   * fp16 / bf16 / fp32 inputs, fp32 accumulation: operands are cast to fp32 before the
-    product, matching torch's CUDA gemv behavior (see AGENTS.md)
+    product, matching torch's CUDA gemv behavior
   * foreach fusion: every list -- same-shape or not -- is multiplied with grouped
     persistent launches, one per (dtype, device) bucket, via device-side size/stride
     tables + pointer tables (like ``torch._foreach_*``; see ``fh_grouped`` and the
@@ -125,7 +125,7 @@ def _mv_grouped_kernel(
                 a = tl.load(a_ptr + m2 * stride_am + ka * stride_ak,
                             mask=mask_m2 & tl.reshape(offs_k < K, (1, BLOCK_K)), other=0.0)
                 bv = tl.load(v_ptr + offs_k * stride_v, mask=offs_k < K, other=0.0)
-                # fp32 products/accumulation (see AGENTS.md: no fp16/bf16 elementwise math)
+                # fp32 products/accumulation (no fp16/bf16 elementwise math)
                 acc += tl.sum(a.to(tl.float32) * bv.to(tl.float32), axis=1)
 
             tl.store(c_ptr + offs_m, acc.to(c_ptr.dtype.element_ty), mask=mask_m)
