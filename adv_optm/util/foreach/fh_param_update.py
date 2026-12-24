@@ -6,6 +6,7 @@ from typing import Dict, Any
 from .. import param_update
 from ..scaled_optm import adjust_wds, scale_wd
 from .fh_cast_util import _foreach_cast_to
+from .triton import triton_foreach_sr_apply_
 
 
 def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
@@ -32,6 +33,69 @@ def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
     for i, x in zip(float_idx, buf.unbind(0)):
         out[i] = x
     return out
+
+
+def _wd_active(scaled) -> bool:
+    """True when a (possibly per-param) wd/cwd value carries a non-None entry."""
+    if scaled is None:
+        return False
+    if isinstance(scaled, (list, tuple)):
+        return any(v is not None for v in scaled)
+    return True
+
+
+def _pick_wd_form(scaled_wd) -> str | None:
+    """Standard-wd op form for the FULL non-None wd list: 'alpha' (uniform
+    floats) / 'mulsub' (non-uniform floats or Tensor values) / None. Chosen
+    from the full list so fused and fallback paths apply the same op."""
+    if scaled_wd is None:
+        return None
+    vals = list(scaled_wd) if isinstance(scaled_wd, (list, tuple)) else [scaled_wd]
+    vals = [v for v in vals if v is not None]
+    if not vals:
+        return None
+    if any(isinstance(v, Tensor) for v in vals):
+        return 'mulsub'
+    if len(set(vals)) == 1 and isinstance(vals[0], float):
+        return 'alpha'
+    return 'mulsub'
+
+
+def _apply_wd_fixed_form(
+    params: list[torch.Tensor],
+    scaled_wd,
+    wd_form: str,
+    wd_target_list: list | None,
+    idx: list[int],
+) -> None:
+    """Standard wd on the subset ``idx`` with the op form FIXED by ``wd_form``
+    (from the full list), so a fused-path subset stays bitwise-identical to
+    the non-fused path. Mirrors _apply_weight_decay's branch structure."""
+    wd_list = (
+        list(scaled_wd) if isinstance(scaled_wd, (list, tuple)) else [scaled_wd] * len(params)
+    )
+    keep = [i for i in idx if wd_list[i] is not None]
+    if not keep:
+        return
+    ps = [params[i] for i in keep]
+    tgt = [
+        wd_target_list[i] if wd_target_list is not None and wd_target_list[i] is not None
+        else params[i]
+        for i in keep
+    ]
+    vals = [wd_list[i] for i in keep]
+    if wd_form == 'alpha':
+        # uniform floats: alpha-add == _foreach_add_(..., alpha=-v)
+        torch._foreach_add_(ps, tgt, alpha=-vals[0])
+    elif any(isinstance(v, Tensor) for v in vals):
+        # Tensor/mixed: tensorize floats, then addcmul == the non-fused branch
+        vals = _wd_vals_to_tensors(vals, ps[0].device)
+        torch._foreach_addcmul_(ps, tgt, vals, value=-1.0)
+    else:
+        # pure-float non-uniform: mul-then-add (addcmul differs by an opmath
+        # rounding in bf16/fp16)
+        scaled = torch._foreach_mul(tgt, vals)
+        torch._foreach_add_(ps, scaled, alpha=-1.0)
 
 def _apply_weight_decay(
     p_calc: list[torch.Tensor] | tuple[Tensor, ...],
@@ -233,6 +297,10 @@ def foreach_apply_parameter_update(
         (SignSGD's foreach path), it is used instead of drawing inside
         copy_stochastic_, so the seeded generator is consumed in the same
         per-param order as the non-foreach reference.
+        The common case (bf16 CUDA params, standard non-cautious wd, no
+        centered wd) takes a fused Triton path (fh_sr_apply): no fp32 upcast
+        temps. Centered wd, cautious wd, wd_scaler (fisher_wd), fp64 and
+        non-CUDA/non-contiguous buckets fall back to the upcast path.
     """
     wd = group["weight_decay"] if wd is None else wd
     cwd = group.get("centered_wd", 0.0)
@@ -297,36 +365,106 @@ def foreach_apply_parameter_update(
     stochastic_rounding = getattr(self, 'stochastic_rounding', False)
     sr_idx: list[int] = []
     p_calc = params
+    fused_sr = False
+    wd_form: str | None = None
+    wd_target_list: list | None = None
+    if wd_target is not None:
+        wd_target_list = (
+            [wd_target] * len(params) if not isinstance(wd_target, (list, tuple))
+            else list(wd_target)
+        )
     if stochastic_rounding:
         sr_idx = [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
         if sr_idx:
-            # Upcast the bf16 params AND their bf16 updates to fp32 in foreach
-            # copies (foreach needs homogeneous dtypes and the reference
-            # applies decay to update_fp32). Only copy the param list when
-            # there is something to upcast.
-            up = _foreach_cast_to([params[i] for i in sr_idx], [torch.float32] * len(sr_idx))
-            p_calc = list(params)
-            for i, x in zip(sr_idx, up):
-                p_calc[i] = x
-            update = _foreach_cast_to(
-                update,
-                [torch.float32 if u.dtype == torch.bfloat16 else u.dtype for u in update],
+            wd_form = _pick_wd_form(scaled_wd)
+            # Fused SR apply (fh_sr_apply): no fp32 upcast temps. Noise is
+            # pre-drawn in sr_idx order to match copy_stochastic_'s per-param
+            # generator consumption.
+            fused_sr = (
+                wd_scaler is None
+                and not _wd_active(scaled_cwd)
+                and not group.get('cautious_wd', False)
+                and all(
+                    params[i].is_cuda and update[i].is_cuda
+                    and params[i].is_contiguous() and update[i].is_contiguous()
+                    and update[i].dtype in (torch.bfloat16, torch.float32)
+                    for i in sr_idx
+                )
+                and (wd_target_list is None or all(
+                    t is None or (
+                        isinstance(t, Tensor) and t.is_cuda and t.is_contiguous()
+                        and t.dtype in (torch.bfloat16, torch.float32)
+                    )
+                    for t in wd_target_list
+                ))
             )
-
-    if scaled_wd is not None or scaled_cwd is not None:
-        _apply_weight_decay(p_calc, update, group, scaled_wd, scaled_cwd, wd_target, cwd_target, anchors)
-
-    # Apply main update
-    torch._foreach_add_(p_calc, update, alpha=-1.0)
-
-    if stochastic_rounding:
-        for i in sr_idx:
-            noise = random_int_tensors[i] if random_int_tensors is not None else None
-            if noise is not None:
-                # Pre-generated noise (compiled path): compile-friendly core.
-                param_update._copy_stochastic_core_(params[i], p_calc[i], noise, inplace=True)
+            if fused_sr:
+                noise = []
+                for i in sr_idx:
+                    nt = random_int_tensors[i] if random_int_tensors is not None else None
+                    noise.append(
+                        nt if nt is not None else param_update._get_random_int_for_sr(params[i])
+                    )
+                # None wd entries -> 0.0, skipped by the kernel (mirrors
+                # _apply_weight_decay's None handling)
+                if wd_form is not None:
+                    if isinstance(scaled_wd, (list, tuple)):
+                        wd_entries = [
+                            scaled_wd[i] if scaled_wd[i] is not None else 0.0 for i in sr_idx
+                        ]
+                    elif scaled_wd is not None:
+                        wd_entries = [scaled_wd] * len(sr_idx)
+                    else:
+                        wd_entries = None  # all-None list -> no decay
+                else:
+                    wd_entries = None
+                triton_foreach_sr_apply_(
+                    [params[i] for i in sr_idx], [update[i] for i in sr_idx], noise,
+                    wd=wd_entries, wd_form=wd_form,
+                    decay_targets=(
+                        [wd_target_list[i] for i in sr_idx] if wd_target_list is not None
+                        else None
+                    ),
+                )
+                del noise
             else:
-                # Draw noise here (uncompiled path).
-                param_update.copy_stochastic_(params[i], p_calc[i], inplace=True)
+                # Upcast the bf16 params AND their bf16 updates to fp32 in foreach
+                # copies (foreach needs homogeneous dtypes and the reference
+                # applies decay to update_fp32).
+                up = _foreach_cast_to([params[i] for i in sr_idx], [torch.float32] * len(sr_idx))
+                p_calc = list(params)
+                for i, x in zip(sr_idx, up):
+                    p_calc[i] = x
+                update = _foreach_cast_to(
+                    update,
+                    [torch.float32 if u.dtype == torch.bfloat16 else u.dtype for u in update],
+                )
+
+    if fused_sr:
+        # fused kernel applied the bf16 params; non-bf16 params take plain
+        # wd+add with the FIXED wd form
+        other_idx = [i for i in range(len(params)) if params[i].dtype != torch.bfloat16]
+        if other_idx:
+            if wd_form is not None:
+                _apply_wd_fixed_form(params, scaled_wd, wd_form, wd_target_list, other_idx)
+            torch._foreach_add_(
+                [params[i] for i in other_idx], [update[i] for i in other_idx], alpha=-1.0
+            )
+    else:
+        if scaled_wd is not None or scaled_cwd is not None:
+            _apply_weight_decay(p_calc, update, group, scaled_wd, scaled_cwd, wd_target, cwd_target, anchors)
+
+        # Apply main update
+        torch._foreach_add_(p_calc, update, alpha=-1.0)
+
+        if stochastic_rounding:
+            for i in sr_idx:
+                noise = random_int_tensors[i] if random_int_tensors is not None else None
+                if noise is not None:
+                    # Pre-generated noise (compiled path): compile-friendly core.
+                    param_update._copy_stochastic_core_(params[i], p_calc[i], noise, inplace=True)
+                else:
+                    # Draw noise here (uncompiled path).
+                    param_update.copy_stochastic_(params[i], p_calc[i], inplace=True)
 
     del update

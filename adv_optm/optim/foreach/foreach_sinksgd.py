@@ -386,7 +386,7 @@ def _foreach_step_vector(
                 anc = _foreach_cast_to([anchors[i] for i in idxs],
                                        [params[i].dtype for i in idxs])
                 deltas = torch._foreach_sub([params[i] for i in idxs], anc)
-                sub = foreach_get_signsgd_wd_target(deltas, denom=denom)
+                sub = foreach_get_signsgd_wd_target(deltas, denom=denom, inplace=True)
                 cwd_targets = [None] * len(params)
                 for j, i in enumerate(idxs):
                     cwd_targets[i] = sub[j]

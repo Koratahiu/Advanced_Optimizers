@@ -44,6 +44,7 @@ def foreach_get_signsgd_wd_target(
     noise: list[torch.Tensor] | None = None,
     is_vector: bool = False,
     raw_noise: list[torch.Tensor] | None = None,
+    inplace: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """
     Computes a signed weight decay target.
@@ -53,18 +54,22 @@ def foreach_get_signsgd_wd_target(
     raw_noise: pre-drawn fresh noise used as-is (non-compiled reference
                semantics: get_signsgd_wd_target draws its own noise when the
                caller passes none). Takes precedence over noise.
+    inplace:   stochastic-sign may mutate ``params`` instead of cloning
+               (p_norm read first); only for scratch tensors.
     """
+    # p_norm BEFORE any in-place mutation (inplace mutates params)
+    p_norm = torch._foreach_norm(params, ord=2)
+
     if stochastic_sign:
         if raw_noise is not None:
             noise = raw_noise
         elif noise is not None:
             # Uncorrelated "new" uniform noise in [-1, 1) without calling RNG again.
             # This uses the chaotic Tent Map: f(x) = 2|x| - 1.
-            # noise.abs_().mul_(2.0).sub_(1.0)
             torch._foreach_abs_(noise)
             torch._foreach_mul_(noise, 2)
             torch._foreach_sub_(noise, 1)
-        so_params = torch._foreach_clone(params)
+        so_params = params if inplace else torch._foreach_clone(params)
         wd_target = apply_stochastic_sign_(so_params, noise, is_vector)
     else:
         wd_target = torch._foreach_sign(params)
@@ -78,8 +83,6 @@ def foreach_get_signsgd_wd_target(
         torch._foreach_clamp_min_(target_norm, lb)
     else:
         target_norm = [math.sqrt(p.numel()) for p in params]
-
-    p_norm = torch._foreach_norm(params, ord=2)
 
     # Scale the target so it match L2 wd strength
     torch._foreach_div_(p_norm, target_norm)

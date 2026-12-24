@@ -8,6 +8,8 @@ from .fh_mean import triton_foreach_mean, triton_vector_mean
 from .fh_oft_sinkhorn import oft_sinkhorn_single, oft_sinkhorn_supported
 from .fh_sum import triton_foreach_sum, triton_vector_sum
 from .fh_prodsum import triton_foreach_prodsum, triton_vector_prodsum
+from .fh_adam_scale import triton_foreach_adam_scale_
+from .fh_sr_apply import triton_foreach_sr_apply_
 
 __all__ = [
     "triton_foreach_atan2_",
@@ -26,4 +28,6 @@ __all__ = [
     "triton_vector_sum",
     "triton_foreach_prodsum",
     "triton_vector_prodsum",
+    "triton_foreach_adam_scale_",
+    "triton_foreach_sr_apply_",
 ]

@@ -10,7 +10,7 @@ from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collec
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_update_util import _foreach_get_fisher_wd_scaler
-from ...util.foreach.triton import triton_foreach_atan2_
+from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_adam_scale_
 
 A = 4 / math.pi
 
@@ -118,8 +118,30 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
 
     for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
 
-        # Compute denom = sqrt(v_{t-1}) for normalization BEFORE updating v_t
-        denom = torch._foreach_sqrt(g_exp_avg_sqs)
+        # Fused denom+normalize (fh_adam_scale), reading v BEFORE the v_t
+        # update below. Off for fisher_wd (needs the pre-eps denom) and for
+        # mutate_grads (the kernel would clobber the raw grads the v_t update
+        # still needs).
+        spectral = group.get('spectral_normalization', False)
+        n_bucket = len(g_params)
+        scale_tensors = g_grads + g_exp_avg_sqs + (g_exp_avgs if use_mt else [])
+        fused_norm = (
+            not fisher_wd
+            and not mutate_grads
+            and all(
+                t.is_cuda and t.is_contiguous()
+                and t.dtype in (torch.float32, torch.bfloat16, torch.float16)
+                for t in scale_tensors
+            )
+            and len({t.dtype for t in scale_tensors}) == 1
+        )
+        if fused_norm:
+            eps_list = [0.0] * n_bucket if use_atan2 else list(eps_groups[(g_params[0].device, g_params[0].dtype)])
+            g_norm = [torch.empty_like(t) for t in g_grads]
+            triton_foreach_adam_scale_(g_grads, g_norm, g_exp_avg_sqs, [1.0] * n_bucket, eps_list, [1.0] * n_bucket, use_atan2)
+        else:
+            # Compute denom = sqrt(v_{t-1}) for normalization BEFORE updating v_t
+            denom = torch._foreach_sqrt(g_exp_avg_sqs)
 
         # Update second moment v_t for the next step using raw g_t
         torch._foreach_mul_(g_exp_avg_sqs, beta2)
@@ -132,43 +154,41 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             eps_for_fisher = None if use_atan2 else eps_groups.get((g_params[0].device, g_params[0].dtype), None)
             wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, use_atan2, eps_for_fisher)
 
-        # Add eps to denom (unless atan2, which is scale-invariant)
-        if not use_atan2:
-            group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
-            torch._foreach_add_(denom, group_adaptive_eps)
+        if not fused_norm:
+            # Add eps to denom (unless atan2, which is scale-invariant)
+            if not use_atan2:
+                group_adaptive_eps = eps_groups.get((g_params[0].device, g_params[0].dtype), None)
+                torch._foreach_add_(denom, group_adaptive_eps)
 
-        # Normalize gradient: g / denom  (or atan2)
-        if use_atan2:
-            g_norm = g_grads if mutate_grads else torch._foreach_clone(g_grads)
-            triton_foreach_atan2_(g_norm, denom)
-        else:
-            if mutate_grads:
-                g_norm = g_grads
-                torch._foreach_div_(g_norm, denom)
+            # Normalize gradient: g / denom  (or atan2)
+            if use_atan2:
+                g_norm = g_grads if mutate_grads else torch._foreach_clone(g_grads)
+                triton_foreach_atan2_(g_norm, denom)
             else:
-                g_norm = torch._foreach_div(g_grads, denom)
-            # Clip normalized gradient. Per-parameter: the reference clips with
-            # clip_lambda(state['step']) per param, and steps can diverge within
-            # a (device, dtype) group when params join it at different times
-            # (e.g. a param whose grad was None on an earlier step). foreach
-            # lists need device-matched tensors (a single CPU tensor would be
-            # treated as a scalar; a list of CPU tensors raises).
-            if clip_lambda is not None:
-                device = g_grads[0].device
-                clip_vals = []
-                for s in g_steps:
-                    cv = clip_lambda(s)
-                    clip_vals.append(cv.to(device) if isinstance(cv, torch.Tensor) else torch.tensor(float(cv), device=device))
-                torch._foreach_clamp_min_(g_norm, [-cv for cv in clip_vals])
-                torch._foreach_clamp_max_(g_norm, clip_vals)
+                if mutate_grads:
+                    g_norm = g_grads
+                    torch._foreach_div_(g_norm, denom)
+                else:
+                    g_norm = torch._foreach_div(g_grads, denom)
+
+        # Clip the DIV path only (atan2 is bounded in [-pi/2, pi/2]; the
+        # reference skips clip there). Per-param clip_lambda(step) -- steps can
+        # diverge within a group. foreach lists need device-matched tensors.
+        if clip_lambda is not None and not use_atan2:
+            device = g_grads[0].device
+            clip_vals = []
+            for s in g_steps:
+                cv = clip_lambda(s)
+                clip_vals.append(cv.to(device) if isinstance(cv, torch.Tensor) else torch.tensor(float(cv), device=device))
+            torch._foreach_clamp_min_(g_norm, [-cv for cv in clip_vals])
+            torch._foreach_clamp_max_(g_norm, clip_vals)
 
         # First moment update: m_t = lerp(m_{t-1}, normalized_grad, 1 - beta1)
         if use_mt:
             torch._foreach_lerp_(g_exp_avgs, g_norm, 1.0 - beta1)
 
-        # Compute updates. With mutate_grads (and no nesterov -- the nesterov
-        # lerp reads g_norm/grads after the clone) the dead grad buffers are
-        # reused instead of a full-size clone.
+        # mutate_grads (no nesterov -- its lerp reads grads after the clone)
+        # reuses the dead grad buffers
         if use_mt:
             if mutate_grads and not nesterov:
                 updates = g_grads
@@ -179,7 +199,9 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                     nv_coef = beta1 if nesterov_coef is None else nesterov_coef
                     torch._foreach_lerp_(updates, g_norm, 1.0 - nv_coef)
         else:
-            updates = g_norm if mutate_grads else torch._foreach_clone(g_norm)
+            # g_norm is fresh in every non-mutate path (and IS grads under
+            # mutate_grads) -- reuse it instead of cloning
+            updates = g_norm
 
         # Spectral normalization via foreach_scale_update
         if group.get('spectral_normalization', False):

@@ -206,6 +206,8 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
         den = torch._foreach_sqrt(v_list)
         torch._foreach_add_(den, [neps] * len(ns_outs))
         torch._foreach_div_(ns_outs, [d.unsqueeze(1) for d in den])
+        # free the full-size scratch before the apply peak below
+        del sq, msu, den
 
     # AdaMuon second moment + adaptive scaling
     if is_adamuon and not group.get('normuon_variant', False):

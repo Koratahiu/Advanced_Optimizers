@@ -7,8 +7,8 @@ per step regardless of how many parameters there are.
 
 Semantics per matrix mirror the reference exactly:
   * bf16 cast, transpose view when rows > cols, spectral-norm normalization
-    (foreach norm/clamp/div -- bitwise identical to the reference), contiguous
-    copy for the transposed case
+    (foreach norm/clamp/div -- bitwise identical to the reference); the
+    transposed views are consumed via strides by fh_baddbmm (no copy)
   * quintic: A = X @ X^T; B = b*A + c*(A@A); X' = a*X + B@X
   * CANS: per-matrix dynamic (c1, c3) from the evolving singular-value bounds
   * transpose back + cast to the input dtype
@@ -72,20 +72,10 @@ def foreach_newton_schulz(
         torch._foreach_clamp_min_(norms, [1.0 / math.sqrt(g.numel()) for g in G_list])
     torch._foreach_div_(Xs, norms)
 
-    # Materialize the transposed views; the reference's .contiguous() is a no-op
-    # for the non-transposed case (it returns the normalized tensor itself).
-    Ys: list[torch.Tensor] = list(views)
-    copy_idx = [i for i, t in enumerate(ts) if t]
-    if copy_idx:
-        bufs = torch._foreach_copy_(
-            [torch.empty_like(views[i]) for i in copy_idx],
-            [views[i] for i in copy_idx],
-        )
-        for i, x in zip(copy_idx, bufs):
-            Ys[i] = x
-
-    # baddbmm operates on 3-D tensors; unsqueeze is a free view.
-    X3 = [x.unsqueeze(0) for x in Ys]
+    # baddbmm consumes strides, so .mT views go in directly; dropping the
+    # prep refs frees those buffers (baddbmm allocates fresh outputs).
+    X3 = [x.unsqueeze(0) for x in views]
+    del Xs, views
 
     if cns:
         # Chebyshev-accelerated Newton-Schulz (CANS): per-matrix dynamic (c1, c3)

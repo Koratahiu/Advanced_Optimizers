@@ -305,7 +305,7 @@ def _foreach_step_sign(
                 sub = foreach_get_signsgd_wd_target(
                     deltas, denom=denom, stochastic_sign=sso and not is_vector,
                     raw_noise=[noise_cwd[i] for i in idxs] if noise_cwd is not None else None,
-                    is_vector=is_vector)
+                    is_vector=is_vector, inplace=True)
                 cwd_targets = [None] * len(params)
                 for j, i in enumerate(idxs):
                     cwd_targets[i] = sub[j]
