@@ -2,8 +2,8 @@
 
     target[j] (bf16) <- bf16(fp32(target[j]) - wd[j]*decay_target[j] - fp32(source[j]))
 
-Nerogar SR (2010.06192): int32 bit-add of a random int32 in [0, 2^16), mask
-& 0xFFFF0000, bf16 store. Replaces the fp32 upcast / add / copy_stochastic_
+Nerogar implementation of BF16 SR (2010.06192): int32 bit-add of a random int32 in [0, 2^16),
+mask & 0xFFFF0000, bf16 store. Replaces the fp32 upcast / add / copy_stochastic_
 loop with one grouped launch and no fp32 temps; bitwise because (-1)*update
 is exact, the SR integer ops are exact, and the masked value stores exactly.
 Noise must be pre-drawn per target in call order (_get_random_int_for_sr) to
