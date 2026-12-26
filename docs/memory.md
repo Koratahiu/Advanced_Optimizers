@@ -14,7 +14,7 @@ Controls the dtype used to store optimizer states (first moment, second moment, 
 | `'fp32'` | Full float32 precision. Highest memory usage. |
 | `'bf16_sr'` | BF16 with stochastic rounding. Good balance of speed and accuracy. |
 | `'fp16'` | Float16 precision. |
-| `'int8_sr'` | 8-bit integer with stochastic rounding and per-block scales. |
+| `'int8_sr'` | 8-bit integer with stochastic rounding and per-block scales. The second moment `v` is stored in the √v domain (better resolution for small values, see https://github.com/Koratahiu/Advanced_Optimizers/issues/43). |
 | `'factored'` | Rank-2 factored mode (SMMF). Stores states as two low-rank matrices. Lowest memory. |
 
 **Example:**

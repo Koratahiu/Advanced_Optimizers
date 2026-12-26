@@ -49,6 +49,14 @@ def get_state(state: dict, key: str, state_precision: str) -> torch.Tensor:
         # dequantize: q * scale (for both int8 symmetric and uint8 non-negative)
         result = blocks * scales.unsqueeze(1)
 
+        # uint8 non-negative states (the second moment v) are stored in the
+        # sqrt domain (see set_state): square back to recover v. Only the v
+        # buffers (exp_avg_sq / second_momentum_buffer) ever dequantize as
+        # uint8, so the storage dtype is the discriminator. NOTE: checkpoints
+        # written before this change stored v directly and are incompatible.
+        if tensor.dtype == torch.uint8:
+            result = result * result
+
         return result.view(-1)[:orig_numel].view(orig_shape)
     elif state_precision == 'bf16_sr':
         return tensor.float()
@@ -106,9 +114,15 @@ def _compute_int8_sym_block_stats(value: torch.Tensor, block_size: int, bits: in
     return scales.squeeze(1)
 
 
-def set_state(state: dict, key: str, value: torch.Tensor, state_precision: str, random_int_state_tensor: torch.Tensor | None, non_neg: bool=False):
+def set_state(state: dict, key: str, value: torch.Tensor, state_precision: str, random_int_state_tensor: torch.Tensor | None, non_neg: bool=False, inplace: bool=False):
     """
     Quantizes or packs the computed state value.
+
+    ``inplace=True`` is the caller's confirmation that ``value`` is not read
+    after this call; set_state then mutates ``value`` in place wherever the
+    precision path allows (currently: int8_sr non-negative states apply the
+    sqrt-domain transform in place). With ``inplace=False`` (default),
+    ``value`` is never mutated.
     """
     if state_precision == 'fp32':
         if state[key] is not value:
@@ -122,6 +136,16 @@ def set_state(state: dict, key: str, value: torch.Tensor, state_precision: str, 
             _copy_stochastic_core_(state[key], value, random_int_state_tensor, False)
 
     elif state_precision == 'int8_sr':
+        if non_neg:
+            # Quantize sqrt(v) instead of v: the second moment is heavy-tailed
+            # near 0, so the sqrt domain spreads values across the full 8-bit
+            # range and gives small v much better effective resolution.
+            # get_state squares uint8 states back to recover v.
+            if inplace:
+                value = value.sqrt_()
+            else:
+                value = value.sqrt()
+
         val_blocks, _, _ = _prepare_int8_blocks(value, _int8_sr_BLOCK_SIZE)
 
         if non_neg:

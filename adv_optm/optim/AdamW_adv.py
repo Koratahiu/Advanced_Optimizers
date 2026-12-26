@@ -442,12 +442,6 @@ class AdamW_adv(torch.optim.Optimizer):
             else:
                 exp_avg_sq.mul_(beta2).addcmul_(grad_vt, grad_vt, value=1.0 - beta2)
 
-            if factored_2nd:
-                for key, val in zip(('mu_v_nmf', 'mv_v_nmf'), _factorize_state(exp_avg_sq.view(d1, d2), signed=False, shifter=state['shifter'])):
-                    state[key].copy_(val)
-            else:
-                set_state(state, 'exp_avg_sq', exp_avg_sq, actual_precision, random_int_state_tensor, non_neg=True)
-
             if group['use_atan2']:
                 denom = exp_avg_sq.sqrt()
                 denom.div_(sqrt_bias_correction2)
@@ -458,6 +452,12 @@ class AdamW_adv(torch.optim.Optimizer):
                 denom.div_(sqrt_bias_correction2).add_(adaptive_eps)
                 if group.get('normed_momentum', False):
                     grad.div_(denom.to(grad.dtype))
+
+            if factored_2nd:
+                for key, val in zip(('mu_v_nmf', 'mv_v_nmf'), _factorize_state(exp_avg_sq.view(d1, d2), signed=False, shifter=state['shifter'])):
+                    state[key].copy_(val)
+            else:
+                set_state(state, 'exp_avg_sq', exp_avg_sq, actual_precision, random_int_state_tensor, non_neg=True, inplace=True)
 
             if use_mt:
                 exp_avg = get_state(state, 'exp_avg', actual_precision)

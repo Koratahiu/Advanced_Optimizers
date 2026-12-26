@@ -300,7 +300,7 @@ class Adopt_adv(torch.optim.Optimizer):
             d1, d2 = state['effective_shape']
             state['mu_v_nmf'], state['mv_v_nmf'] = _nnmf(vt_init.view(d1, d2))
         else:
-            set_state(state, 'exp_avg_sq', vt_init, sp, None, non_neg=True)
+            set_state(state, 'exp_avg_sq', vt_init, sp, None, non_neg=True, inplace=True)
         del vt_init
 
     @torch.no_grad()
@@ -488,7 +488,7 @@ class Adopt_adv(torch.optim.Optimizer):
                 for key, val in zip(('mu_v_nmf', 'mv_v_nmf'), _factorize_state(vt.view(d1, d2), signed=False, shifter=state['shifter'])):
                     state[key].copy_(val)
             else:
-                set_state(state, 'exp_avg_sq', vt, actual_precision, random_int_state_tensor, non_neg=True)
+                set_state(state, 'exp_avg_sq', vt, actual_precision, random_int_state_tensor, non_neg=True, inplace=True)
             del random_int_state_tensor
 
 
