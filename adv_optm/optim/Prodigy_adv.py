@@ -498,13 +498,6 @@ class Prodigy_adv(torch.optim.Optimizer):
             else:
                 exp_avg_sq.mul_(beta2).addcmul_(grad_vt, grad_vt, value=d * d * (1.0 - beta2))
 
-            if factored_2nd:
-                for key, val in zip(('mu_v_nmf', 'mv_v_nmf'), _factorize_state(exp_avg_sq.view(d1, d2), signed=False, shifter=state['shifter'])):
-                    state[key].copy_(val)
-            else:
-                set_state(state, 'exp_avg_sq', exp_avg_sq, actual_precision, random_int_state_tensor, non_neg=True)
-            del random_int_state_tensor
-
             if group['use_atan2']:
                 denom = exp_avg_sq.sqrt()
                 update.atan2_(denom.to(update.dtype))
@@ -512,6 +505,13 @@ class Prodigy_adv(torch.optim.Optimizer):
                 denom = exp_avg_sq.sqrt()
                 denom.add_(d * adaptive_eps)
                 update.div_(denom.to(update.dtype))
+
+            if factored_2nd:
+                for key, val in zip(('mu_v_nmf', 'mv_v_nmf'), _factorize_state(exp_avg_sq.view(d1, d2), signed=False, shifter=state['shifter'])):
+                    state[key].copy_(val)
+            else:
+                set_state(state, 'exp_avg_sq', exp_avg_sq, actual_precision, random_int_state_tensor, non_neg=True, inplace=True)
+            del random_int_state_tensor
 
             wd_scaler = _get_fisher_wd_scaler(group, state.get("wd_scaler"), p, denom, group['use_atan2'])
 
