@@ -5,10 +5,32 @@ import math
 from . import param_update
 
 try:
-    from .symmetric_matmul import xxt, ba_plus_caa
+    from .symmetric_matmul import xxt, ba_plus_caa, xxt_q, ba_plus_caa_q, bx_q, quantize_int8_tilewise, int8_block_size
     _HAS_SYMMETRIC_KERNELS = True
 except ImportError:
     _HAS_SYMMETRIC_KERNELS = False
+
+
+def _int8_iteration(X: torch.Tensor, steps: int, a: float, b: float, c: float) -> torch.Tensor:
+    """Quintic Newton-Schulz with all three matmuls in int8 (see symmetric_matmul.py). X: normalized,
+    contiguous 2D bf16 with rows <= cols."""
+    M, N = X.shape
+    T = int8_block_size(M)
+    # zero rows and columns leave the iteration on the other entries unchanged; they make both sizes whole tiles
+    pad_m, pad_n = -M % T, -N % T
+    if pad_m or pad_n:
+        X = torch.nn.functional.pad(X, (0, pad_n, 0, pad_m))
+    qx, sx = quantize_int8_tilewise(X, T)
+    # one scale per T x T tile: the same int8 values serve X.mT, stored transposed for B @ X
+    qxt, sxt = qx.mT.contiguous(), sx.mT.contiguous()
+    for i in range(steps):
+        # A = X @ X.mT; returns its diagonal and the rest as int8
+        A, d, qo, so = xxt_q(qx, sx, T)
+        # B = b * A + c * (A @ A); returns its diagonal and the rest as int8
+        db, qb, sb = ba_plus_caa_q(qo, so, A, d, c, b, T)
+        # X = a * X + B @ X; returns X also as int8 for the next iteration, as is and transposed
+        X, qx, sx, qxt, sxt = bx_q(qb, sb, qxt, sxt, X, db, a, T, i < steps - 1)
+    return X[:M, :N] if pad_m or pad_n else X
 
 
 def _use_symmetric_kernels(X: torch.Tensor) -> bool:
@@ -22,6 +44,7 @@ def _newton_schulz_iteration(
     coeffs: tuple[float, float, float] = (3.4445, -4.7750, 2.0315),
     cns: bool = False,
     cns_a_bound: float = 1e-4,
+    int8: bool = False,
 ) -> torch.Tensor:
     """
     Performs the Newton-Schulz iteration to find the nearest orthogonal matrix.
@@ -65,6 +88,9 @@ def _newton_schulz_iteration(
 
     # Pre-allocate for performance
     X = X.contiguous()
+    if int8 and symmetric and not cns and X.ndim == 2:
+        X = _int8_iteration(X, steps, a, b, c)
+        return (X.mT if transposed else X).to(G.dtype)
     if not symmetric:
         A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
     # Allocating B and C for standard NS to avoid loop allocations
@@ -148,6 +174,7 @@ def _compiled_newton_schulz_iteration(
     coeffs: tuple[float, float, float] = (3.4445, -4.7750, 2.0315),
     cns: bool = False,
     cns_a_bound: float = 1e-4,
+    int8: bool = False,
 ) -> torch.Tensor:
     """
     Newton-Schulz iteration refactored for torch.compile compatibility.
@@ -169,6 +196,10 @@ def _compiled_newton_schulz_iteration(
 
     # Triton kernels that compute only one half of the symmetric products X @ X.mT and A @ A
     symmetric = _use_symmetric_kernels(X)
+
+    if int8 and symmetric and not cns and X.ndim == 2:
+        X = _int8_iteration(X.contiguous(), steps, a, b, c)
+        return (X.mT if transposed else X).to(G.dtype)
 
     if cns:
         # Chebyshev-accelerated Newton-Schulz (CANS)
@@ -228,6 +259,7 @@ def newton_schulz(
     ortho_rank: int = 128,
     G_sketch: torch.Tensor | None = None,
     compiled: bool = False,
+    int8: bool = False,
 ) -> torch.Tensor:
     """
     Public entry point for Muon orthogonalization.
@@ -244,6 +276,8 @@ def newton_schulz(
         cns_a_bound (float): CANS lower bound.
         low_rank_ortho (bool): Whether to project to low rank before orthogonalizing.
         ortho_rank (int): Rank for low-rank projection.
+        int8 (bool): Run the matmuls of the quintic iteration in int8 (CUDA with Triton, 2D inputs, not with
+            CANS); otherwise bf16.
     """
     if compiled:
         ns_fn = _compiled_newton_schulz_iteration
@@ -294,6 +328,7 @@ def newton_schulz(
                 coeffs=coeffs,
                 cns=cns,
                 cns_a_bound=cns_a_bound,
+                int8=int8,
             )
 
             # 5. Project back to the original space
@@ -307,6 +342,7 @@ def newton_schulz(
         coeffs=coeffs,
         cns=cns,
         cns_a_bound=cns_a_bound,
+        int8=int8,
     )
 
 def _is_suitable_for_muon(
