@@ -65,6 +65,9 @@ class Muon_adv(torch.optim.Optimizer):
         rms_rescaling (bool): Use Root-Mean-Square for the final update
             vector, used for RMS-aligned rescaling. Allows for the reuse of existing Adam
             learning rate schedules. (default: True).
+        ns_int8 (bool): If True, runs the matmuls of the Newton-Schulz iteration in int8, with one scale per
+            T x T tile and the diagonal of X @ X.T split off. Needs CUDA and Triton, and is not used with accelerated_ns.
+            (default: False)
         accelerated_ns (bool): If True, enables Chebyshev-accelerated Newton-Schulz, which
             dynamically calculates optimal 3rd-order polynomial coefficients. (default: False)
         cns_a_bound (float): Initial lower bound for singular values for CANS. When None
@@ -143,6 +146,7 @@ class Muon_adv(torch.optim.Optimizer):
         normuon_variant: bool = False,
         beta2_normuon: float = 0.95,
         normuon_eps: float = 1e-8,
+        ns_int8: bool = False,
         # CANS
         accelerated_ns: bool = False,
         cns_a_bound: float | None = None,
@@ -219,7 +223,7 @@ class Muon_adv(torch.optim.Optimizer):
             "normuon_variant": normuon_variant, "beta2_normuon": beta2_normuon,
             "normuon_eps": normuon_eps,
             # CANS
-            "accelerated_ns": accelerated_ns, "cns_a_bound": cns_a_bound,
+            "accelerated_ns": accelerated_ns, "cns_a_bound": cns_a_bound, "ns_int8": ns_int8,
             # MARS-M
             "approx_mars": approx_mars, "mars_gamma": mars_gamma,
             # Spectral Normalization
@@ -518,7 +522,8 @@ class Muon_adv(torch.optim.Optimizer):
                 low_rank_ortho=group['low_rank_ortho'],
                 ortho_rank=group['ortho_rank'],
                 G_sketch=random_G_sketch,
-                compiled=group.get('compiled_optimizer', False)
+                compiled=group.get('compiled_optimizer', False),
+                int8=group.get('ns_int8', False),
             )
 
             if group['normuon_variant']:
@@ -560,7 +565,8 @@ class Muon_adv(torch.optim.Optimizer):
                     low_rank_ortho=group['low_rank_ortho'],
                     ortho_rank=group['ortho_rank'],
                     G_sketch=random_G_sketch,
-                    compiled=group.get('compiled_optimizer', False)
+                    compiled=group.get('compiled_optimizer', False),
+                    int8=group.get('ns_int8', False),
                 )
 
                 # NorMuon Logic
