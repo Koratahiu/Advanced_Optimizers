@@ -1,4 +1,4 @@
-"""Fused torch.baddbmm: beta*input + alpha*(A@B). Input may be broadcastable or None (beta forced to 0); epilogue in fp32, rounded once. Fallback: torch (fp64, N==1)."""
+"""Fused torch.baddbmm: beta*input + alpha*(A@B). Input may be broadcastable or None (beta forced to 0); epilogue in fp32, rounded once. Operands may carry differing dtypes and are cast on load to `compute_dtype` (bf16 on-the-fly math for Newton-Schulz); outputs are written in `out_dtype`. Fallback: torch (CPU / N==1)."""
 
 from __future__ import annotations
 
@@ -14,12 +14,13 @@ from .fh_norm import _get_x_table
 
 __all__ = ["triton_baddbmm", "triton_foreach_baddbmm"]
 
-# tl.dot supports fp32 but not fp64 -> fp64 falls back to torch.baddbmm.
+# tl.dot supports fp32 but not fp64 -> fp64 compute falls back to torch.baddbmm.
 _BMM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _BMM_TL_DTYPES = {
     torch.float16: tl.float16,
     torch.bfloat16: tl.bfloat16,
     torch.float32: tl.float32,
+    torch.float64: tl.float64,
 }
 
 # Per-group (beta, alpha) table cache. Newton-Schulz reuses the same coefficient
@@ -39,6 +40,7 @@ def _baddbmm_gemm_kernel(
     stride_cb, stride_cm, stride_cn,
     stride_ib, stride_im, stride_in,
     beta, alpha,
+    COMPUTE_DTYPE: tl.constexpr, OUT_DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     """Tiled GEMM with a fused input epilogue:
@@ -69,26 +71,27 @@ def _baddbmm_gemm_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_rem = K - k * BLOCK_K
-        a = tl.load(a_ptrs, mask=mask_m & (ka < k_rem), other=0.0)
-        b = tl.load(b_ptrs, mask=(kb < k_rem) & mask_n, other=0.0)
+        # Cast on load: operands may be fp32/fp64 while the math runs in bf16.
+        a = tl.load(a_ptrs, mask=mask_m & (ka < k_rem), other=0.0).to(COMPUTE_DTYPE)
+        b = tl.load(b_ptrs, mask=(kb < k_rem) & mask_n, other=0.0).to(COMPUTE_DTYPE)
         acc = tl.dot(a, b, acc, input_precision="ieee")
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
 
-    # Fused epilogue. Cast the input to fp32 before the math: Triton would otherwise
-    # keep bf16/fp16 elementwise math in bf16/fp16.
+    # Fused epilogue. Cast through compute_dtype, then to fp32 before the math:
+    # Triton would otherwise keep bf16/fp16 elementwise math in bf16/fp16.
     mask_mn = mask_m & mask_n
     if beta != 0.0:
         c_in_ptrs = (c_in_ptr
                      + bi.to(tl.int64) * stride_ib
                      + m2 * stride_im
                      + n2 * stride_in)
-        c_in = tl.load(c_in_ptrs, mask=mask_mn, other=0.0).to(tl.float32)
+        c_in = tl.load(c_in_ptrs, mask=mask_mn, other=0.0).to(COMPUTE_DTYPE).to(tl.float32)
         val = beta * c_in + alpha * acc
     else:
         val = alpha * acc
 
-    c = val.to(c_ptr.dtype.element_ty)
+    c = val.to(OUT_DTYPE)
     c_ptrs = c_ptr + bi.to(tl.int64) * stride_cb + m2 * stride_cm + n2 * stride_cn
     tl.store(c_ptrs, c, mask=mask_mn)
 
@@ -98,7 +101,8 @@ def _baddbmm_grouped_gemm_kernel(
     a_table, b_table, c_in_table, c_table, meta, ab_table,
     G,
     NUM_SM: tl.constexpr,
-    DTYPE: tl.constexpr,
+    A_DTYPE: tl.constexpr, B_DTYPE: tl.constexpr, CIN_DTYPE: tl.constexpr,
+    COMPUTE_DTYPE: tl.constexpr, OUT_DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
     """Grouped persistent GEMM with fused beta/alpha epilogue over differing shapes."""
@@ -130,10 +134,10 @@ def _baddbmm_grouped_gemm_kernel(
         num_tiles = B * num_pid_m * num_pid_n
 
         while tile_idx >= last_end and tile_idx < last_end + num_tiles:
-            a_ptr = tl.load(a_table + g).to(tl.pointer_type(DTYPE))
-            b_ptr = tl.load(b_table + g).to(tl.pointer_type(DTYPE))
-            c_in_ptr = tl.load(c_in_table + g).to(tl.pointer_type(DTYPE))
-            c_ptr = tl.load(c_table + g).to(tl.pointer_type(DTYPE))
+            a_ptr = tl.load(a_table + g).to(tl.pointer_type(A_DTYPE))
+            b_ptr = tl.load(b_table + g).to(tl.pointer_type(B_DTYPE))
+            c_in_ptr = tl.load(c_in_table + g).to(tl.pointer_type(CIN_DTYPE))
+            c_ptr = tl.load(c_table + g).to(tl.pointer_type(OUT_DTYPE))
 
             tile = tile_idx - last_end
             bi = tile // (num_pid_m * num_pid_n)
@@ -154,8 +158,9 @@ def _baddbmm_grouped_gemm_kernel(
             acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
             for k in range(0, tl.cdiv(K, BLOCK_K)):
                 k_rem = K - k * BLOCK_K
-                a = tl.load(a_ptrs, mask=mask_m & (ka < k_rem), other=0.0)
-                b = tl.load(b_ptrs, mask=(kb < k_rem) & mask_n, other=0.0)
+                # Cast on load: operands may be fp32/fp64 while the math runs in bf16.
+                a = tl.load(a_ptrs, mask=mask_m & (ka < k_rem), other=0.0).to(COMPUTE_DTYPE)
+                b = tl.load(b_ptrs, mask=(kb < k_rem) & mask_n, other=0.0).to(COMPUTE_DTYPE)
                 acc = tl.dot(a, b, acc, input_precision="ieee")
                 a_ptrs += BLOCK_K * stride_ak
                 b_ptrs += BLOCK_K * stride_bk
@@ -166,12 +171,12 @@ def _baddbmm_grouped_gemm_kernel(
                              + bi.to(tl.int64) * stride_ib
                              + m2 * stride_im
                              + n2 * stride_in)
-                c_in = tl.load(c_in_ptrs, mask=mask_mn, other=0.0).to(tl.float32)
+                c_in = tl.load(c_in_ptrs, mask=mask_mn, other=0.0).to(COMPUTE_DTYPE).to(tl.float32)
                 val = beta * c_in + alpha * acc
             else:
                 val = alpha * acc
 
-            c = val.to(c_ptr.dtype.element_ty)
+            c = val.to(OUT_DTYPE)
             c_ptrs = c_ptr + bi.to(tl.int64) * stride_cb + m2 * stride_cm + n2 * stride_cn
             tl.store(c_ptrs, c, mask=mask_mn)
 
@@ -202,15 +207,30 @@ def _input_strides(input: torch.Tensor, B: int, M: int, N: int) -> tuple[int, in
     return 0, 0, 0
 
 
-def _baddbmm_pair_ok(input, a: torch.Tensor, b: torch.Tensor) -> bool:
-    """True when the triple can be handled by the Triton kernels."""
-    if not _pair_ok(a, b) or b.shape[2] == 1:  # no GEMV path here (NS never hits N==1)
+_PTR_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _baddbmm_pair_ok(input, a: torch.Tensor, b: torch.Tensor, compute_dtype) -> bool:
+    """True when the triple can be handled by the Triton kernels. Operand
+    dtypes may differ (fp32/fp64 inputs cast on load to compute_dtype; tl.dot
+    needs compute_dtype in fp16/bf16/fp32, so fp64 compute falls back)."""
+    if compute_dtype not in _BMM_DTYPES:
+        return False
+    if not (
+        a.is_cuda and b.is_cuda and a.device == b.device
+        and not a.is_complex() and not b.is_complex()
+        and a.dtype in _PTR_DTYPES and b.dtype in _PTR_DTYPES
+        and a.dim() == 3 and b.dim() == 3
+        and a.shape[0] == b.shape[0] and a.shape[2] == b.shape[1]
+        and min(a.shape[0], a.shape[1], a.shape[2], b.shape[2]) > 0
+        and b.shape[2] != 1  # no GEMV path here (NS never hits N==1)
+    ):
         return False
     if input is None:
         return True
     return (
         input.is_cuda and input.device == a.device
-        and not input.is_complex() and input.dtype == a.dtype
+        and not input.is_complex() and input.dtype in _PTR_DTYPES
         and _input_shape_ok(input, a.shape[0], a.shape[1], b.shape[2])
     )
 
@@ -223,16 +243,27 @@ def _gemm_blocks(M: int, N: int, K: int) -> tuple[int, int, int]:
     return bm, bn, bk
 
 
-def _torch_fallback(input, a: torch.Tensor, b: torch.Tensor, beta: float, alpha: float):
+def _torch_fallback(input, a: torch.Tensor, b: torch.Tensor, beta: float, alpha: float,
+                    compute_dtype=None, out_dtype=None):
     """torch path for pairs the kernels cannot handle (surfaces torch's own errors)."""
+    if compute_dtype is not None and (a.dtype != compute_dtype or b.dtype != compute_dtype
+                                      or (input is not None and input.dtype != compute_dtype)):
+        a, b = a.to(compute_dtype), b.to(compute_dtype)
+        if input is not None:
+            input = input.to(compute_dtype)
     if input is None:
         out = torch.bmm(a, b)
-        return out.mul_(alpha) if alpha != 1.0 else out
-    return torch.baddbmm(input, a, b, beta=beta, alpha=alpha)
+        if alpha != 1.0:
+            out = out.mul_(alpha)
+    else:
+        out = torch.baddbmm(input, a, b, beta=beta, alpha=alpha)
+    if out_dtype is not None and out.dtype != out_dtype:
+        out = out.to(out_dtype)
+    return out
 
 
 def _launch(input, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
-            beta: float, alpha: float) -> None:
+            beta: float, alpha: float, compute_dtype, out_dtype) -> None:
     B, M, K = a.shape
     N = b.shape[2]
     if input is not None:
@@ -249,6 +280,8 @@ def _launch(input, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
         c.stride(0), c.stride(1), c.stride(2),
         sb, sm, sn,
         beta, alpha,
+        COMPUTE_DTYPE=_BMM_TL_DTYPES[compute_dtype],
+        OUT_DTYPE=_BMM_TL_DTYPES[out_dtype],
         BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=4,
     )
 
@@ -272,10 +305,15 @@ def _grouped_baddbmm(
     b_tensors: list[torch.Tensor],
     betas: list[float],
     alphas: list[float],
+    compute_dtype,
+    out_dtype,
 ) -> list[torch.Tensor]:
-    """Grouped persistent launch over pairs of differing shapes/strides."""
+    """Grouped persistent launch over pairs of differing shapes/strides. All
+    pairs share a/b/input pointer dtypes (bucketed by the caller); operands are
+    cast on load to compute_dtype and outputs are written in out_dtype."""
     device = a_tensors[0].device
-    dtype = a_tensors[0].dtype
+    a_dtype, b_dtype = a_tensors[0].dtype, b_tensors[0].dtype
+    cin_dtype = inputs[0].dtype if inputs[0] is not None else a_dtype
     n = len(a_tensors)
     outs: list[torch.Tensor] = [None] * n
 
@@ -285,7 +323,7 @@ def _grouped_baddbmm(
     for inp, a, b, beta, alpha in zip(inputs, a_tensors, b_tensors, betas, alphas):
         B, M, K = a.shape
         N = b.shape[2]
-        c = torch.empty((B, M, N), device=device, dtype=dtype)
+        c = torch.empty((B, M, N), device=device, dtype=out_dtype)
         # meta row = B, M, N, K, a/b/c/i strides (16)
         if inp is not None:
             sb, sm, sn = _input_strides(inp, B, M, N)
@@ -305,10 +343,10 @@ def _grouped_baddbmm(
 
     meta = _get_meta_table(meta_rows, device)
     ab_table = _get_ab_table(ab_pairs, device)
-    a_table = _get_x_table([a.data_ptr() for a in a_tensors], device, dtype)
-    b_table = _get_x_table([b.data_ptr() for b in b_tensors], device, dtype)
-    c_in_table = _get_x_table(in_ptrs, device, dtype)
-    c_table = _get_x_table([c.data_ptr() for c in outs], device, dtype)
+    a_table = _get_x_table([a.data_ptr() for a in a_tensors], device, a_dtype)
+    b_table = _get_x_table([b.data_ptr() for b in b_tensors], device, b_dtype)
+    c_in_table = _get_x_table(in_ptrs, device, cin_dtype)
+    c_table = _get_x_table([c.data_ptr() for c in outs], device, out_dtype)
 
     Ms = [a.shape[1] for a in a_tensors]
     Ns = [b.shape[2] for b in b_tensors]
@@ -319,7 +357,11 @@ def _grouped_baddbmm(
 
     _baddbmm_grouped_gemm_kernel[(num_sms(device),)](
         a_table, b_table, c_in_table, c_table, meta, ab_table, n,
-        NUM_SM=num_sms(device), DTYPE=_BMM_TL_DTYPES[dtype],
+        NUM_SM=num_sms(device),
+        A_DTYPE=_BMM_TL_DTYPES[a_dtype], B_DTYPE=_BMM_TL_DTYPES[b_dtype],
+        CIN_DTYPE=_BMM_TL_DTYPES[cin_dtype],
+        COMPUTE_DTYPE=_BMM_TL_DTYPES[compute_dtype],
+        OUT_DTYPE=_BMM_TL_DTYPES[out_dtype],
         BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=4,
     )
     return outs
@@ -332,17 +374,24 @@ def triton_baddbmm(
     batch2: torch.Tensor,
     beta: float = 1.0,
     alpha: float = 1.0,
+    compute_dtype=None,
+    out_dtype=None,
 ) -> torch.Tensor:
-    """torch.baddbmm with fused Triton kernel; input may be None (beta forced to 0). Torch fallback for CPU / fp64 / N==1 / empty."""
+    """torch.baddbmm with fused Triton kernel; input may be None (beta forced to 0). Operands are cast on load to `compute_dtype` (default: batch1.dtype) and the output is written in `out_dtype` (default: batch1.dtype). Torch fallback for CPU / fp64 compute / N==1 / empty."""
     if input is None:
         beta = 0.0
-    if not _baddbmm_pair_ok(input, batch1, batch2):
-        return _torch_fallback(input, batch1, batch2, beta, alpha)
+    if compute_dtype is None:
+        compute_dtype = batch1.dtype
+    if out_dtype is None:
+        out_dtype = batch1.dtype
+    if not _baddbmm_pair_ok(input, batch1, batch2, compute_dtype):
+        return _torch_fallback(input, batch1, batch2, beta, alpha,
+                               compute_dtype, out_dtype)
 
     B, M, K = batch1.shape
     N = batch2.shape[2]
-    c = torch.empty((B, M, N), device=batch1.device, dtype=batch1.dtype)
-    _launch(input, batch1, batch2, c, beta, alpha)
+    c = torch.empty((B, M, N), device=batch1.device, dtype=out_dtype)
+    _launch(input, batch1, batch2, c, beta, alpha, compute_dtype, out_dtype)
     return c
 
 
@@ -352,8 +401,10 @@ def triton_foreach_baddbmm(
     b_list: list[torch.Tensor],
     beta=1.0,
     alpha=1.0,
+    compute_dtype=None,
+    out_dtype=None,
 ) -> list[torch.Tensor]:
-    """List torch.baddbmm: grouped persistent launches per (dtype, device) bucket; beta/alpha may be single floats or per-pair lists."""
+    """List torch.baddbmm: grouped persistent launches per (operand dtypes, compute/out dtype, device) bucket; beta/alpha/compute_dtype/out_dtype may be single values or per-pair lists. Operands are cast on load to compute_dtype (default: per-pair a.dtype) and outputs are written in out_dtype (default: per-pair a.dtype)."""
     if not a_list:
         return []
     n = len(a_list)
@@ -372,24 +423,44 @@ def triton_foreach_baddbmm(
     # No-input pairs: force beta = 0 (matches torch's "input ignored when beta == 0").
     betas = [0.0 if inp is None else betas[i] for i, inp in enumerate(input_list)]
 
+    compute_dtypes = (list(compute_dtype) if isinstance(compute_dtype, (list, tuple))
+                      else [compute_dtype] * n)
+    out_dtypes = (list(out_dtype) if isinstance(out_dtype, (list, tuple))
+                  else [out_dtype] * n)
+    if len(compute_dtypes) != n or len(out_dtypes) != n:
+        raise RuntimeError(
+            f"triton_foreach_baddbmm: compute/out_dtype length mismatch "
+            f"({len(compute_dtypes)}/{len(out_dtypes)} vs {n} pairs)"
+        )
+    compute_dtypes = [cd if cd is not None else a.dtype
+                      for cd, a in zip(compute_dtypes, a_list)]
+    out_dtypes = [od if od is not None else a.dtype
+                  for od, a in zip(out_dtypes, a_list)]
+
     if n == 1:
         # single tensor: original single-pair fn (routes to torch itself if needed)
-        return [triton_baddbmm(input_list[0], a_list[0], b_list[0], betas[0], alphas[0])]
+        return [triton_baddbmm(input_list[0], a_list[0], b_list[0], betas[0], alphas[0],
+                               compute_dtype=compute_dtypes[0], out_dtype=out_dtypes[0])]
 
     results: list = [None] * n
 
     buckets: dict = {}
     for i, (inp, a, b) in enumerate(zip(input_list, a_list, b_list)):
-        if not _baddbmm_pair_ok(inp, a, b):
-            results[i] = _torch_fallback(inp, a, b, betas[i], alphas[i])
+        if not _baddbmm_pair_ok(inp, a, b, compute_dtypes[i]):
+            results[i] = _torch_fallback(inp, a, b, betas[i], alphas[i],
+                                         compute_dtypes[i], out_dtypes[i])
             continue
-        buckets.setdefault((a.dtype, a.device), []).append(i)
+        cin_dtype = inp.dtype if inp is not None else None
+        buckets.setdefault((a.dtype, b.dtype, cin_dtype,
+                            compute_dtypes[i], out_dtypes[i], a.device), []).append(i)
 
     for members in buckets.values():
         if len(members) == 1:
             i = members[0]
             results[i] = triton_baddbmm(input_list[i], a_list[i], b_list[i],
-                                        betas[i], alphas[i])
+                                        betas[i], alphas[i],
+                                        compute_dtype=compute_dtypes[i],
+                                        out_dtype=out_dtypes[i])
             continue
         outs = _grouped_baddbmm(
             [input_list[i] for i in members],
@@ -397,6 +468,7 @@ def triton_foreach_baddbmm(
             [b_list[i] for i in members],
             [betas[i] for i in members],
             [alphas[i] for i in members],
+            compute_dtypes[members[0]], out_dtypes[members[0]],
         )
         for j, i in enumerate(members):
             results[i] = outs[j]

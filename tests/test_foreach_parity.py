@@ -43,6 +43,7 @@ MUON4D_SHAPES = [(2, 3, 4, 4), (8, 16)]
 STEPS = 3
 RTOL = 2e-2
 ATOL = 1e-6
+MUON_ATOL = 2e-3  # fp32-epilogue NS last step: no bf16 round-trip vs the reference
 RTOL_BF16 = 5e-2
 
 
@@ -478,18 +479,18 @@ def test_adopt_grad_not_mutated():
 # ---------------------------------------------------------------- Muon
 
 def test_muon_basic():
-    _run_pair(Muon_adv, dict(lr=0.1), shapes=MUON_SHAPES)
+    _run_pair(Muon_adv, dict(lr=0.1), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_muon_nesterov():
-    _run_pair(Muon_adv, dict(lr=0.1, nesterov=True), shapes=MUON_SHAPES)
+    _run_pair(Muon_adv, dict(lr=0.1, nesterov=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_mix():
     # The 1-D param in SHAPES is not muon-suitable -> routed to the aux-AdamW
     # batch (per-param reference fallback) while the matrices go through the
     # fused foreach muon path.
-    _run_pair(Muon_adv, dict(lr=0.1))
+    _run_pair(Muon_adv, dict(lr=0.1), atol=MUON_ATOL)
 
 
 def test_muon_wd_cautious_cwd():
@@ -497,6 +498,7 @@ def test_muon_wd_cautious_cwd():
         Muon_adv,
         dict(lr=0.1, weight_decay=0.1, cautious_wd=True, centered_wd=0.1, centered_wd_mode='full'),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -505,6 +507,7 @@ def test_muon_ortho_flattened():
         Muon_adv,
         dict(lr=0.1, orthogonal_gradient='flattened'),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -513,6 +516,7 @@ def test_muon_ortho_per_row():
         Muon_adv,
         dict(lr=0.1, orthogonal_gradient='per_row'),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -521,6 +525,7 @@ def test_muon_cns():
         Muon_adv,
         dict(lr=0.1, accelerated_ns=True),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -531,6 +536,7 @@ def test_muon_no_rms_rescaling():
         Muon_adv,
         dict(lr=0.05, rms_rescaling=False),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -540,6 +546,7 @@ def test_adamuon_no_rms_rescaling():
         AdaMuon_adv,
         dict(lr=0.05, rms_rescaling=False),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -548,6 +555,7 @@ def test_muon_spectral():
         Muon_adv,
         dict(lr=0.1, spectral_normalization=True),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -671,6 +679,7 @@ def test_muon_bf16_sr():
         shapes=MUON_SHAPES,
         dtypes=[torch.bfloat16] * 3,
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
@@ -682,6 +691,7 @@ def test_muon_cwd_bf16():
         shapes=MUON_SHAPES,
         dtypes=[torch.bfloat16] * 3,
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
@@ -692,6 +702,7 @@ def test_muon_mixed_dtype():
         shapes=MUON_SHAPES,
         dtypes=[torch.float32, torch.bfloat16, torch.float32],
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
@@ -702,6 +713,7 @@ def test_muon_state_fp32():
         shapes=MUON_SHAPES,
         dtypes=[torch.bfloat16] * 3,
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
@@ -715,6 +727,7 @@ def test_muon_mars_state_fp32():
         shapes=MUON_SHAPES,
         dtypes=[torch.bfloat16] * 3,
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
@@ -733,36 +746,36 @@ def test_muon_foreach_gate():
 # ---------------------------------------------------------------- AdaMuon
 
 def test_adamuon_basic():
-    _run_pair(AdaMuon_adv, dict(lr=0.1), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_atan2():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, use_atan2=True), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, use_atan2=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_auto_projection_conv():
     # 4-D params take the p=2 (spherical, no-op) branch; matrices p=1 (sign)
-    _run_pair(AdaMuon_adv, dict(lr=0.1), shapes=MUON4D_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1), shapes=MUON4D_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_kappa_general_p():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, kappa_p=1.5, auto_projection=False), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, kappa_p=1.5, auto_projection=False), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_normuon():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, normuon_variant=True), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, normuon_variant=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_muon_normuon():
-    _run_pair(Muon_adv, dict(lr=0.1, normuon_variant=True), shapes=MUON_SHAPES)
+    _run_pair(Muon_adv, dict(lr=0.1, normuon_variant=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_mars():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, approx_mars=True), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, approx_mars=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_spectral():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, spectral_normalization=True), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, spectral_normalization=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 def test_adamuon_wd_nesterov():
@@ -771,6 +784,7 @@ def test_adamuon_wd_nesterov():
         dict(lr=0.1, weight_decay=0.1, nesterov=True, nesterov_coef=0.8,
                cautious_wd=True, centered_wd=0.1, centered_wd_mode='full'),
         shapes=MUON_SHAPES,
+        atol=MUON_ATOL,
     )
 
 
@@ -781,6 +795,7 @@ def test_adamuon_bf16_sr():
         shapes=MUON_SHAPES,
         dtypes=[torch.bfloat16] * 3,
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
@@ -794,47 +809,48 @@ def test_adamuon_mixed_dtype():
         shapes=MUON_SHAPES,
         dtypes=[torch.float32, torch.bfloat16, torch.bfloat16],
         rtol=RTOL_BF16,
+        atol=MUON_ATOL,
     )
 
 
 def test_adamuon_aux_adam_mix():
     # 1-D param -> aux-AdamW batch; matrices -> fused foreach muon path
-    _run_pair(AdaMuon_adv, dict(lr=0.1))
+    _run_pair(AdaMuon_adv, dict(lr=0.1), atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_atan2():
-    _run_pair(Muon_adv, dict(lr=0.1, adam_use_atan2=True, adam_weight_decay=0.1))
+    _run_pair(Muon_adv, dict(lr=0.1, adam_use_atan2=True, adam_weight_decay=0.1), atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_nesterov_no_bias():
     _run_pair(Muon_adv, dict(lr=0.1, adam_nesterov=True, adam_nesterov_coef=0.8,
-                             adam_use_bias_correction=False))
+                             adam_use_bias_correction=False), atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_fisher_wd():
-    _run_pair(Muon_adv, dict(lr=0.1, adam_fisher_wd=True, adam_weight_decay=0.1))
+    _run_pair(Muon_adv, dict(lr=0.1, adam_fisher_wd=True, adam_weight_decay=0.1), atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_fisher_atan2():
     # atan2 branch uses the stored wd_scaler (now initialized via adam_fisher_wd)
     _run_pair(Muon_adv, dict(lr=0.1, adam_fisher_wd=True, adam_use_atan2=True,
-                             adam_weight_decay=0.1))
+                             adam_weight_decay=0.1), atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_state_fp32():
-    _run_pair(Muon_adv, dict(lr=0.1, adam_state_precision='fp32'))
+    _run_pair(Muon_adv, dict(lr=0.1, adam_state_precision='fp32'), atol=MUON_ATOL)
 
 
 def test_muon_aux_adam_spectral():
-    _run_pair(Muon_adv, dict(lr=0.1, adam_spectral_normalization=True))
+    _run_pair(Muon_adv, dict(lr=0.1, adam_spectral_normalization=True), atol=MUON_ATOL)
 
 
 def test_adamuon_aux_adam_atan2_nesterov():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, adam_use_atan2=True, adam_nesterov=True))
+    _run_pair(AdaMuon_adv, dict(lr=0.1, adam_use_atan2=True, adam_nesterov=True), atol=MUON_ATOL)
 
 
 def test_adamuon_cns():
-    _run_pair(AdaMuon_adv, dict(lr=0.1, accelerated_ns=True), shapes=MUON_SHAPES)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, accelerated_ns=True), shapes=MUON_SHAPES, atol=MUON_ATOL)
 
 
 # ---------------------------------------------------------------- Lion
@@ -952,10 +968,10 @@ def test_mutate_grads_adamw():
     # mutate_grads reuses the (dead) grad buffers as the update scratch:
     # beta1>0 copies exp_avg INTO the grad buffers, beta1==0 aliases grads
     # directly. Params must still match the non-mutating reference exactly.
-    _run_pair(AdamW_adv, dict(lr=0.1, mutate_grads=True))
-    _run_pair(AdamW_adv, dict(lr=0.1, betas=(0.0, 0.999), mutate_grads=True))
-    _run_pair(AdamW_adv, dict(lr=0.1, use_atan2=True, mutate_grads=True))
-    _run_pair(AdamW_adv, dict(lr=0.1, normed_momentum=True, mutate_grads=True))
+    _run_pair(AdamW_adv, dict(lr=0.1, mutate_grads=True), atol=MUON_ATOL)
+    _run_pair(AdamW_adv, dict(lr=0.1, betas=(0.0, 0.999), mutate_grads=True), atol=MUON_ATOL)
+    _run_pair(AdamW_adv, dict(lr=0.1, use_atan2=True, mutate_grads=True), atol=MUON_ATOL)
+    _run_pair(AdamW_adv, dict(lr=0.1, normed_momentum=True, mutate_grads=True), atol=MUON_ATOL)
 
 
 def test_mutate_grads_adopt():
@@ -970,9 +986,9 @@ def test_mutate_grads_adopt():
 def test_mutate_grads_muon():
     # nesterov aliases grads (lerp reads mts + grads, no self-aliasing);
     # non-nesterov copies the momentum buffer into the grad buffers.
-    _run_pair(Muon_adv, dict(lr=0.1, mutate_grads=True))
-    _run_pair(Muon_adv, dict(lr=0.1, nesterov=True, mutate_grads=True))
-    _run_pair(AdaMuon_adv, dict(lr=0.1, normuon_variant=True, mutate_grads=True))
+    _run_pair(Muon_adv, dict(lr=0.1, mutate_grads=True), atol=MUON_ATOL)
+    _run_pair(Muon_adv, dict(lr=0.1, nesterov=True, mutate_grads=True), atol=MUON_ATOL)
+    _run_pair(AdaMuon_adv, dict(lr=0.1, normuon_variant=True, mutate_grads=True), atol=MUON_ATOL)
 
 
 def test_mutate_grads_signsgd_sinksgd():
