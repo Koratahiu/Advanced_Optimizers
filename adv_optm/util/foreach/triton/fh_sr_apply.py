@@ -1,23 +1,4 @@
-"""Fused in-place bf16 stochastic-rounding apply, bitwise vs the upcast path.
-
-    target[j] (bf16) <- bf16(fp32(target[j]) - wd[j]*decay_target[j] - fp32(source[j]))
-
-Nerogar implementation of BF16 SR (2010.06192): int32 bit-add of a random int32 in [0, 2^16),
-mask & 0xFFFF0000, bf16 store. Replaces the fp32 upcast / add / copy_stochastic_
-loop with one grouped launch and no fp32 temps; bitwise because (-1)*update
-is exact, the SR integer ops are exact, and the masked value stores exactly.
-Noise must be pre-drawn per target in call order (_get_random_int_for_sr) to
-match copy_stochastic_'s per-param generator consumption.
-
-Optional fused standard wd (BEFORE the subtraction), op forms mirroring the
-non-fused path: 'alpha' (uniform floats) -> tl.math.fma(-w, target, p)
-== _foreach_add_(p, target, alpha=-w) bitwise; 'mulsub' (non-uniform floats
-or Tensor values) -> p - w*target (fp fusion may contract this to a
-single-rounding fma, ~1 ulp vs the mul-then-add reference -- accepted).
-wd None/0.0 skips decay; decay_targets[j] overrides the decay target (None ->
-target = p). NOT fused (callers fall back): centered wd, cautious wd,
-wd_scaler (fisher_wd), non-bf16 targets.
-"""
+"""Fused bf16 SR apply, bitwise vs the upcast path. wd: 'alpha' -> FMA, 'mulsub' -> p - w*t (fp fusion off); noise pre-drawn in call order. Fallback: centered wd, cautious wd, wd_scaler, non-bf16 targets."""
 
 from __future__ import annotations
 
@@ -117,11 +98,7 @@ def triton_foreach_sr_apply_(
     wd_form: str | None = None,
     decay_targets: list | None = None,
 ) -> None:
-    """In-place fused apply (see module docstring). ``targets`` bf16 CUDA
-    contiguous; ``sources`` bf16/fp32; ``noise`` int32; ``wd`` floats / 0-dim
-    fp32 CUDA / None; ``decay_targets`` bf16/fp32 CUDA / None. One grouped
-    launch per (device, source dtype, decay-target dtype) bucket. Callers gate
-    on those properties and fall back otherwise (fh_param_update)."""
+    """Fused bf16 SR apply (see module docstring); wd=None/0.0 skips decay."""
     if not targets:
         return
     n = len(targets)

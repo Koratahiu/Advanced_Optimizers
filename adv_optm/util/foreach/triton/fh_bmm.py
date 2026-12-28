@@ -1,33 +1,4 @@
-"""Fused Triton kernels for batched matrix multiply -- a torch.bmm fallback for foreach paths.
-
-Drop-in replacement for the ``[torch.bmm(A, B) for A, B in zip(a_list, b_list)]`` pattern
-used in the foreach optimizer paths (there is no ``torch._foreach_bmm`` in torch, so this
-provides the same fused list semantics).
-
-Supported:
-  * ``(batch, M, K) @ (batch, K, N) -> (batch, M, N)``
-  * arbitrary strides on the inputs, so ``G.mT`` views (transposed last two dims, as used
-    by the spectral power iteration) work without materializing a copy
-  * fp16 / bf16 / fp32 inputs, fp32 accumulation
-      - fp32 uses IEEE dot precision to match torch's non-TF32 fp32 matmul
-      - fp16/bf16 accumulate in fp32 (matches torch's CUDA matmul behavior)
-  * specialized ``N == 1`` path (per-batch matrix-vector product, the shape used by the
-    spectral power iteration in the OFT/scaled optimizers): no ``tl.dot``, so it works for
-    any block size (including < 16, where MMA would pad) and skips the MMA waste
-  * foreach fusion: every list is multiplied with grouped
-    persistent launches, one per (dtype, device) bucket and GEMM/GEMV class, via
-    device-side size/stride tables + pointer tables (like ``torch._foreach_*``;
-    see ``fh_grouped`` and the Triton grouped-GEMM tutorial). Single-element lists
-    use the dedicated single-pair kernels.
-
-Fallbacks (no error, ``torch.bmm`` is used instead):
-  * CPU tensors, fp64 (tl.dot has no f64 support), complex / int / bool dtypes
-  * non-3-D inputs, mismatched shapes, empty dims (batch / M / K / N == 0)
-
-Tolerances:
-  Results match ``torch.bmm`` to ~1e-6 relative for fp32 and ~1e-3 (fp16) / ~1e-2 (bf16)
-  because accumulation order differs; never compare fused matmul kernels bitwise.
-"""
+"""Fused torch.bmm. fp32 accumulation, IEEE dot for fp32; N==1 GEMV path (no tl.dot, works for blocks < 16). Fallback: torch for CPU / fp64 / non-3D."""
 
 from __future__ import annotations
 
@@ -49,7 +20,6 @@ _BMM_TL_DTYPES = {
 }
 
 
-# kernels
 
 @triton.jit
 def _bmm_gemm_kernel(
@@ -146,13 +116,7 @@ def _bmm_grouped_gemm_kernel(
     DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """Grouped persistent GEMM over a list of pairs with *different* shapes.
-
-    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device. Per-group meta row (int32, 13 values):
-      B, M, N, K, stride_ab, stride_am, stride_ak,
-      stride_bb, stride_bk, stride_bn, stride_cb, stride_cm, stride_cn.
-    Tile sizes are constexpr (sized from the max dims across groups); per-group masks
-    handle ragged edges, so groups may differ in shape and strides freely."""
+    """Grouped persistent GEMM over pairs of differing shapes/strides."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -221,12 +185,7 @@ def _bmm_grouped_gemv_kernel(
     DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """Grouped persistent N == 1 path over a list of pairs with *different* shapes.
-
-    Per-group meta row (int32, 10 values):
-      B, M, K, stride_ab, stride_am, stride_ak, stride_bb, stride_bk,
-      stride_cb, stride_cm.
-    No tl.dot, so M/K may be < 16 (typical OFT block sizes)."""
+    """Grouped persistent N==1 GEMV over pairs of differing shapes/strides."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -279,7 +238,6 @@ def _bmm_grouped_gemv_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _bmm_ok(a: torch.Tensor, b: torch.Tensor) -> bool:
     """True when the pair can be handled by the Triton kernels."""
@@ -344,8 +302,7 @@ def _grouped_bmm(
     a_tensors: list[torch.Tensor],
     b_tensors: list[torch.Tensor],
 ) -> list[torch.Tensor]:
-    """One grouped persistent launch per GEMM/GEMV class over pairs that may have
-    *different* shapes/strides (same dtype/device). Returns one output per pair."""
+    """Grouped persistent launch per GEMM/GEMV class over differing shapes/strides."""
     outs: list[torch.Tensor] = [None] * len(a_tensors)
     gemv_idx = [j for j, b in enumerate(b_tensors) if b.shape[2] == 1]
     gemm_idx = [j for j, b in enumerate(b_tensors) if b.shape[2] != 1]
@@ -413,15 +370,9 @@ def _grouped_bmm(
     return outs
 
 
-# public API
 
 def triton_bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """
-    ``torch.bmm`` with a fused Triton kernel.
-
-    Falls back to ``torch.bmm`` for CPU / fp64 / complex inputs, non-3-D tensors,
-    incompatible or empty shapes. Strided inputs (e.g. ``G.mT``) are consumed as-is.
-    """
+    """torch.bmm with fused Triton kernel (GEMM, or GEMV for N==1); torch fallback for CPU / fp64 / non-3D / empty."""
     if not _pair_ok(a, b):
         return torch.bmm(a, b)
 
@@ -436,15 +387,7 @@ def triton_foreach_bmm(
     a_list: list[torch.Tensor],
     b_list: list[torch.Tensor],
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_bmm``-style list API (which does not exist in torch).
-
-    All valid pairs fuse into grouped persistent launches -- one per (dtype, device)
-    bucket and GEMM/GEMV class -- regardless of whether their shapes/strides match
-    (heterogeneous-shape support; see ``fh_grouped``). Single-element lists (and
-    single-member buckets) route to ``triton_bmm``; pairs Triton cannot handle fall
-    back to ``torch.bmm``.
-    """
+    """List torch.bmm: grouped persistent launches per (dtype, device) bucket and GEMM/GEMV class; torch fallback per pair."""
     if not a_list:
         return []
     if len(a_list) != len(b_list):

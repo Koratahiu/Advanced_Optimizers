@@ -15,19 +15,7 @@ def foreach_scale_update(
     v_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     target_scale: list | None = None,
 ) -> list[Tensor, ...]:
-    """
-    Applies adaptive scaling to the parameter update based on the parameter's
-    role (DoRA, OFT, or LoRA/Full Finetuning).
-
-    Args:
-        params: The original parameter tensors.
-        update: The computed gradient/update tensors to be scaled.
-        lr: The learning rate.
-        state: The state dict used for spectral normalization.
-
-    Returns:
-        The scaled update tensors.
-    """
+    """Adaptive scaling by param role (DoRA / OFT / spectral / vector); buckets processed independently and reassembled in original order."""
     if not params:
         return list(update)
 

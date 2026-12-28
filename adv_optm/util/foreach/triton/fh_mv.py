@@ -1,29 +1,4 @@
-"""Fused Triton kernels for matrix-vector products -- a torch.mv fallback for foreach paths.
-
-Drop-in replacement for the ``[torch.mv(A, v) for A, v in zip(a_list, v_list)]`` pattern
-used in the foreach optimizer paths (there is no ``torch._foreach_mv`` in torch, so this
-provides the same fused list semantics).
-
-Supported:
-  * ``(M, K) @ (K,) -> (M,)`` with arbitrary strides on both inputs, so ``W.mT`` views
-    (transposed weights, as used by the spectral power iteration in the scaled
-    optimizers) work without materializing a copy
-  * fp16 / bf16 / fp32 inputs, fp32 accumulation: operands are cast to fp32 before the
-    product, matching torch's CUDA gemv behavior
-  * foreach fusion: every list -- same-shape or not -- is multiplied with grouped
-    persistent launches, one per (dtype, device) bucket, via device-side size/stride
-    tables + pointer tables (like ``torch._foreach_*``; see ``fh_grouped`` and the
-    Triton grouped-GEMM tutorial). Single-element lists use the dedicated
-    single-pair kernel.
-
-Fallbacks (no error, ``torch.mv`` is used instead):
-  * CPU tensors, fp64, complex / int / bool dtypes
-  * non-2-D matrices / non-1-D vectors, mismatched shapes, empty dims (M / K == 0)
-
-Tolerances:
-  Results match ``torch.mv`` to ~1e-6 relative for fp32 and ~1e-3 (fp16) / ~1e-2 (bf16)
-  because accumulation order differs; never compare fused matmul kernels bitwise.
-"""
+"""Fused torch.mv (M,K)@(K,). fp32 accumulation (operands cast first). Fallback: torch for CPU / fp64 / non-2D."""
 
 from __future__ import annotations
 
@@ -47,7 +22,6 @@ _MV_TL_DTYPES = {
 }
 
 
-# kernels
 
 @triton.jit
 def _mv_kernel(
@@ -87,13 +61,7 @@ def _mv_grouped_kernel(
     DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """Grouped persistent gemv over a list of pairs with *different* shapes.
-
-    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device (tutorial
-    grouped-GEMM pattern). Per-group meta row (int32, 5 values):
-      M, K, stride_am, stride_ak, stride_v.
-    Tile sizes are constexpr (sized from the max dims across groups); per-group masks
-    handle ragged edges."""
+    """Grouped persistent mv over pairs of differing shapes/strides."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -134,7 +102,6 @@ def _mv_grouped_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _mv_ok(a: torch.Tensor, v: torch.Tensor) -> bool:
     """True when the pair can be handled by the Triton kernels."""
@@ -171,8 +138,7 @@ def _grouped_mv(
     a_tensors: list[torch.Tensor],
     v_tensors: list[torch.Tensor],
 ) -> list[torch.Tensor]:
-    """One grouped persistent launch over pairs that may have *different*
-    shapes/strides (same dtype/device). Returns one output per pair."""
+    """Grouped persistent mv over differing shapes/strides."""
     n = len(a_tensors)
     device = a_tensors[0].device
     dtype = a_tensors[0].dtype
@@ -203,16 +169,9 @@ def _grouped_mv(
     return outs
 
 
-# public API
 
 def triton_mv(a: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-    """
-    ``torch.mv`` with a fused Triton kernel.
-
-    Falls back to ``torch.mv`` for CPU / fp64 / complex inputs, non-2-D / non-1-D
-    operands, incompatible or empty shapes. Strided inputs (e.g. ``W.mT``) are
-    consumed as-is.
-    """
+    """torch.mv with fused Triton kernel; torch fallback for CPU / fp64 / non-2D / empty."""
     if not _mv_ok(a, v):
         return torch.mv(a, v)
 
@@ -225,14 +184,7 @@ def triton_foreach_mv(
     a_list: list[torch.Tensor] | tuple[torch.Tensor, ...],
     v_list: list[torch.Tensor] | tuple[torch.Tensor, ...],
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_mv``-style list API (which does not exist in torch).
-
-    All valid pairs fuse into grouped persistent launches -- one per (dtype, device)
-    bucket -- regardless of whether their shapes/strides match (heterogeneous-shape
-    support; see ``fh_grouped``). Single-element lists (and single-member buckets)
-    route to ``triton_mv``; pairs Triton cannot handle fall back to ``torch.mv``.
-    """
+    """List torch.mv: grouped persistent launches per (dtype, device) bucket; torch fallback per pair."""
     if not a_list:
         return []
     if len(a_list) != len(v_list):

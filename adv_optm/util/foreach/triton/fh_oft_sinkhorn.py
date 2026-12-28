@@ -1,23 +1,4 @@
-"""Fused Triton kernel for the OFT skew-symmetric Sinkhorn normalization.
-
-Fuses the entire ``_apply_oft_sinkhorn_single`` pipeline into ONE kernel launch:
-
-  1. build the skew-symmetric G block  (batch, bs, bs)  from the packed upper-
-     triangular ``update`` entries via the cached triu structural indices,
-  2. optionally build the parameter block Q the same way (OrthoGrad),
-  3. run the full Sinkhorn iteration loop *in registers* (one program per batch
-     element):  row-norm -> clamp -> sqrt -> outer-product divide, and per
-     iteration the optional ortho projection + magnitude restoration,
-  4. gather the upper-triangular entries back into ``update`` in-place.
-
-This replaces the per-iteration chain of torch ops
-(vector_norm / clamp / sqrt / div / sum / addcmul / mul / index_put / gather),
-which costs ~5 launches per iteration per tensor, with a single launch.
-
-Everything is kept in fp32 registers (torch's reductions also accumulate in
-fp32 for half dtypes, but the torch path rounds intermediates back to the
-storage dtype each iteration; this kernel is strictly more precise there).
-"""
+"""One-launch OFT Sinkhorn: build skew G from packed triu entries, iterate in registers (row-norm/clamp/sqrt/outer-div, ortho + magnitude restore), gather back in-place. fp32 registers -- stricter than torch's per-iteration rounding."""
 
 from __future__ import annotations
 
@@ -133,7 +114,7 @@ def _global_scale_kernel(
 
 def oft_sinkhorn_supported(update: torch.Tensor, p: torch.Tensor | None,
                            ortho_project: bool, block_size: int, n_el: int) -> bool:
-    """Whether the fused kernel can handle this (update, param) pair."""
+    """True when the tensor can use the fused OFT Sinkhorn kernel."""
     if not (update.is_cuda and update.is_contiguous() and update.dtype in _SUPPORTED_DTYPES):
         return False
     if update.ndim != 2 or update.shape[-1] != n_el:
@@ -156,13 +137,7 @@ def oft_sinkhorn_single(
     p: torch.Tensor | None = None,
     ortho_project: bool = False,
 ) -> torch.Tensor:
-    """
-    Runs the fused OFT Sinkhorn loop on ``update`` in-place, including the
-    global L2 normalization (two kernel launches total).
-
-    Caller must have verified ``oft_sinkhorn_supported`` and supplied the cached
-    triu structural index tensors ``rows`` / ``cols`` (length C(block_size, 2)).
-    """
+    """Single-tensor OFT Sinkhorn (one kernel launch); see module docstring."""
     n_el = update.shape[-1]
     batch_size = update.shape[0]
     has_ortho = ortho_project and p is not None

@@ -9,11 +9,7 @@ def apply_stochastic_sign_(
         noise: list[torch.Tensor] | None,
         is_vector: bool = False
         ) -> tuple[torch.Tensor, ...]:
-    """
-    Applies the Iterative L-infinity Stochastic Sign operator.
-    Uses uniform noise injection to compute the stochastic sign.
-    Uses torch._foreach_ operations.
-    """
+    """Iterative L-inf stochastic sign: row/col max-normalize, then sign(v + U[-1,1])."""
     if is_vector:
         torch._foreach_sign_(update)
         return update

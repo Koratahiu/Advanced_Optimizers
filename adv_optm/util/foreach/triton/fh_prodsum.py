@@ -1,21 +1,4 @@
-"""Fused Triton kernels for dim-reductions of element-wise products.
-
-``sum(x * y, dim=...)`` (or ``sum(x * x, dim=...)`` when ``y`` is None) for
-lists of tensors, eliminating the full-size ``torch._foreach_mul`` intermediate
-that the foreach optimizer paths currently materialize before reducing
-(e.g. OrthoGrad's ``w_sq``/``p_dot_g`` temporaries, SR-Sinkhorn's ortho
-projection dot).
-
-Numerics (deliberate, matches the ``mul -> sum`` pattern these kernels replace):
-  * the element-wise product ``x * y`` is computed in the INPUT dtype (torch's
-    ``_foreach_mul`` rounds the product to the input dtype), then
-  * the accumulation happens in fp32 (fp64 for fp64 inputs), exactly like
-    ``triton_foreach_sum`` over the product tensor (which mirrors torch's CUDA
-    sum behavior).
-So ``triton_foreach_prodsum(x, y, dim=d)`` matches
-``triton_foreach_sum(torch._foreach_mul(x, y), dim=d)``
-while never allocating the product tensor.
-"""
+"""Fused sum(x*y, dim) / sum(x*x): product rounded to input dtype, accumulate fp32/fp64, no product temp. Bitwise vs sum(_foreach_mul(x, y))."""
 
 from __future__ import annotations
 
@@ -23,18 +6,12 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import _acc_dtype, _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table, _resolve_dim, _triton_ok
 
 __all__ = ["triton_vector_prodsum", "triton_foreach_prodsum"]
 
 
-def _acc_dtype(dtype: torch.dtype):
-    """Accumulation dtype: fp64 for fp64 inputs, fp32 otherwise (matches torch CUDA)."""
-    return tl.float64 if dtype == torch.float64 else tl.float32
-
-
-# kernels
 
 @triton.jit
 def _prodsum_row_kernel(
@@ -106,9 +83,7 @@ def _prodsum_row_grouped_kernel(
     ACC: tl.constexpr,
     HAS_Y: tl.constexpr,
 ):
-    """Grouped persistent row reduction of x*y (or x*x) over tensors of
-    *different* shapes. Per-group meta row (int32, 2 values): rows, dim_size.
-    One tile per row; BLOCK is sized from the max dim_size."""
+    """Grouped persistent prodsum row reduction; int32 meta: rows, dim_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -157,9 +132,7 @@ def _prodsum_col_grouped_kernel(
     ACC: tl.constexpr,
     HAS_Y: tl.constexpr,
 ):
-    """Grouped persistent column reduction of x*y (or x*x) over tensors of
-    *different* shapes. Per-group meta row (int32, 3 values): rows, dim_size,
-    inner_size. Tiles per group: rows * cdiv(inner_size, BLOCK_I)."""
+    """Grouped persistent prodsum col reduction; int32 meta: rows, dim_size, inner_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -203,7 +176,6 @@ def _prodsum_col_grouped_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _launch(x: torch.Tensor, y: torch.Tensor | None, d: int, dim_size: int,
             inner_size: int, out_shape) -> torch.Tensor:
@@ -239,10 +211,7 @@ def _grouped_prodsum(
     dim: int,
     keepdim: bool,
 ) -> dict[int, torch.Tensor]:
-    """Grouped persistent product-sum over tensors that may have *different*
-    shapes (same dtype/device, contiguous, non-empty reduction). Two launches at
-    most (row class + col class). Returns {member index: result} with keepdim
-    applied."""
+    """Grouped persistent prodsum over differing shapes; at most two launches (row + col)."""
     device = tensors[members[0]].device
     dtype = tensors[members[0]].dtype
     tl_dtype = _TL_DTYPE[dtype]
@@ -299,7 +268,6 @@ def _grouped_prodsum(
             for i, r in zip(members, resolved)}
 
 
-# public API
 
 def triton_vector_prodsum(
     x: torch.Tensor,
@@ -307,15 +275,7 @@ def triton_vector_prodsum(
     dim: int = -1,
     keepdim: bool = False,
 ) -> torch.Tensor:
-    """
-    ``sum(x * y, dim=...)`` (or ``sum(x * x, dim=...)`` when ``y`` is None) with a
-    fused Triton reduction. The product is computed in the input dtype and
-    accumulated in fp32 (fp64 for fp64), matching ``torch.sum((x * y), dim=...)``
-    up to FMA contraction on fp32 column reductions (<= 1 ulp).
-
-    Falls back to ``torch.sum(x * y, ...)`` for CPU / non-contiguous / non-float
-    inputs, tuple dims, 0-dim tensors, empty reductions, and mismatched ``y``.
-    """
+    """sum(x*y, dim) / sum(x*x) with fused Triton reduction; torch fallback for CPU / non-contig / tuple dim / empty / 0-dim."""
     def _torch_fallback():
         prod = x * x if y is None else x * y
         return torch.sum(prod, dim=dim, keepdim=keepdim)
@@ -343,19 +303,7 @@ def triton_foreach_prodsum(
     dim: int = -1,
     keepdim: bool = False,
 ) -> list[torch.Tensor]:
-    """
-    ``triton_foreach_sum``-style list API for ``sum(x_i * y_i, dim)`` (or
-    ``sum(x_i * x_i, dim)`` when ``y_list`` is None), with ``dim`` / ``keepdim``
-    support.
-
-    All valid tensors fuse into grouped persistent launches -- one per
-    (dtype, device) bucket, split into at most two launches (row class + col
-    class) -- regardless of whether their shapes match (heterogeneous-shape
-    support; see ``fh_grouped``). Single-element lists (and single-member
-    buckets) route to ``triton_vector_prodsum``; tensors Triton cannot handle
-    (and pairs whose ``y`` is not the same shape/dtype as ``x``) fall back to
-    ``torch.sum(x * y, ...)``.
-    """
+    """List prodsum: grouped persistent launches per (dtype, device) bucket, row/col classes; torch fallback per tensor."""
     if not x_list:
         return []
     if y_list is not None and len(y_list) != len(x_list):

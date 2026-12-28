@@ -1,43 +1,4 @@
-"""Fused Triton batched matrix-multiply-accumulate (baddbmm) -- the torch.addmm/baddbmm
-analogue of fh_bmm, built for the foreach Newton-Schulz orthogonalization paths.
-
-Drop-in replacement for the ``[torch.baddbmm(inp, A, B, beta=beta, alpha=alpha)
-for ...]`` pattern used in foreach optimizer paths (there is no ``torch._foreach_baddbmm``
-in torch, so this provides the same fused list semantics).
-
-Semantics mirror ``torch.baddbmm`` / ``torch.addmm``::
-
-    out = beta * input + alpha * (batch1 @ batch2)
-
-with:
-  * ``input`` per pair may be a (B, M, N) tensor, broadcastable (M, N) / (N,) / scalar
-    views (consumed via strides, never materialized), or None -- meaning "no input
-    term", in which case beta is forced to 0 (mirrors torch's "input is ignored when
-    beta == 0", so garbage/NaN in an unused input buffer can never leak into the result)
-  * ``beta`` / ``alpha`` may be a single float or a per-pair list/tuple
-  * ``(batch, M, K) @ (batch, K, N) -> (batch, M, N)``, arbitrary input strides (so
-    ``G.mT`` views work without a copy), fp16 / bf16 / fp32 with fp32 accumulation
-      - fp32 uses IEEE dot precision to match torch's non-TF32 fp32 matmul
-      - the epilogue (beta * input + alpha * acc) is computed in fp32 and rounded to
-        the output dtype once, matching the cuBLAS baddbmm epilogue
-
-Why this exists: the quintic Newton-Schulz iteration of Muon_adv/AdaMuon_adv is three
-fused matmuls per step (``A = X @ X^T``, ``B = b*A + c*(A@A)``, ``X' = a*X + B@X``),
-i.e. 15 ``addmm``/``baddbmm`` launches per parameter per step. The grouped persistent
-machinery (one launch per (dtype, device) bucket) fuses the whole list into 3 launches
-per step regardless of how many parameters there are.
-
-Fallbacks (no error, torch is used instead):
-  * CPU tensors, fp64 (tl.dot has no f64 support), complex / int / bool dtypes
-  * non-3-D batch inputs, mismatched shapes, empty dims (batch / M / K / N == 0)
-  * N == 1: no dedicated GEMV path here (Newton-Schulz never hits it); falls back to
-    torch.baddbmm / torch.bmm
-  * input dtype != batch1 dtype: torch's own promotion rules are preserved there
-
-Tolerances:
-  Results match ``torch.baddbmm`` to ~1e-6 relative for fp32 and ~1e-3 (fp16) / ~1e-2
-  (bf16) because accumulation order differs; never compare fused matmul kernels bitwise.
-"""
+"""Fused torch.baddbmm: beta*input + alpha*(A@B). Input may be broadcastable or None (beta forced to 0); epilogue in fp32, rounded once. Fallback: torch (fp64, N==1)."""
 
 from __future__ import annotations
 
@@ -68,7 +29,6 @@ _AB_TABLE_CACHE_MAX = 64
 _ab_table_cache: OrderedDict = OrderedDict()
 
 
-# kernels
 
 @triton.jit
 def _baddbmm_gemm_kernel(
@@ -141,17 +101,7 @@ def _baddbmm_grouped_gemm_kernel(
     DTYPE: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
 ):
-    """Grouped persistent GEMM with fused input epilogue over a list of pairs with
-    *different* shapes.
-
-    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device.
-    Per-group meta row (int32, 16 values):
-      B, M, N, K, stride_ab, stride_am, stride_ak,
-      stride_bb, stride_bk, stride_bn, stride_cb, stride_cm, stride_cn,
-      stride_ib, stride_im, stride_in.
-    Per-group ab_table row (fp32, 2 values): beta, alpha.
-    Tile sizes are constexpr (sized from the max dims across groups); per-group masks
-    handle ragged edges, so groups may differ in shape and strides freely."""
+    """Grouped persistent GEMM with fused beta/alpha epilogue over differing shapes."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -229,7 +179,6 @@ def _baddbmm_grouped_gemm_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _input_shape_ok(input: torch.Tensor, B: int, M: int, N: int) -> bool:
     """True when `input` is broadcast-compatible with a (B, M, N) baddbmm input."""
@@ -324,8 +273,7 @@ def _grouped_baddbmm(
     betas: list[float],
     alphas: list[float],
 ) -> list[torch.Tensor]:
-    """One grouped persistent launch over pairs that may have *different*
-    shapes/strides (same dtype/device). Returns one output per pair."""
+    """Grouped persistent launch over pairs of differing shapes/strides."""
     device = a_tensors[0].device
     dtype = a_tensors[0].dtype
     n = len(a_tensors)
@@ -377,7 +325,6 @@ def _grouped_baddbmm(
     return outs
 
 
-# public API
 
 def triton_baddbmm(
     input,
@@ -386,16 +333,7 @@ def triton_baddbmm(
     beta: float = 1.0,
     alpha: float = 1.0,
 ) -> torch.Tensor:
-    """
-    ``torch.baddbmm(input, batch1, batch2, beta=beta, alpha=alpha)`` with a fused
-    Triton kernel.
-
-    ``input`` may be None (no input term; beta is then forced to 0). Falls back to
-    ``torch.baddbmm`` for CPU / fp64 / complex inputs, non-3-D tensors, incompatible
-    or empty shapes, N == 1, and input dtypes differing from batch1's (torch's own
-    promotion rules are preserved there). Strided inputs (e.g. ``G.mT``) are consumed
-    as-is.
-    """
+    """torch.baddbmm with fused Triton kernel; input may be None (beta forced to 0). Torch fallback for CPU / fp64 / N==1 / empty."""
     if input is None:
         beta = 0.0
     if not _baddbmm_pair_ok(input, batch1, batch2):
@@ -415,16 +353,7 @@ def triton_foreach_baddbmm(
     beta=1.0,
     alpha=1.0,
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_baddbmm``-style list API (which does not exist in torch).
-
-    ``beta`` / ``alpha`` may be a single float or a per-pair list/tuple; pairs with
-    ``input=None`` get beta forced to 0. All valid pairs fuse into one grouped
-    persistent launch per (dtype, device) bucket regardless of whether their
-    shapes/strides match (heterogeneous-shape support; see ``fh_grouped``).
-    Single-element lists (and single-member buckets) route to ``triton_baddbmm``;
-    pairs Triton cannot handle fall back to ``torch.baddbmm`` / ``torch.bmm``.
-    """
+    """List torch.baddbmm: grouped persistent launches per (dtype, device) bucket; beta/alpha may be single floats or per-pair lists."""
     if not a_list:
         return []
     n = len(a_list)

@@ -28,7 +28,7 @@ def _foreach_norm_by_dims(
     keepdim: bool = True,
     ord=2,
 ) -> list[Tensor]:
-    """triton_foreach_norm grouped by per-tensor dim value (dims[j] may differ per tensor)."""
+    """triton_foreach_norm grouped by per-tensor dim value."""
     results: list[Tensor] = [None] * len(ts)
     for dval in sorted(set(dims)):
         idx = [j for j, d in enumerate(dims) if d == dval]
@@ -43,7 +43,7 @@ def _foreach_sum_by_dims(
     dims: list[int],
     keepdim: bool = True,
 ) -> list[Tensor]:
-    """triton_foreach_sum grouped by per-tensor dim value (dims[j] may differ per tensor)."""
+    """triton_foreach_sum grouped by per-tensor dim value."""
     results: list[Tensor] = [None] * len(ts)
     for dval in sorted(set(dims)):
         idx = [j for j, d in enumerate(dims) if d == dval]
@@ -59,8 +59,7 @@ def _foreach_prodsum_by_dims(
     dims: list[int],
     keepdim: bool = True,
 ) -> list[Tensor]:
-    """triton_foreach_prodsum grouped by per-tensor dim value (dims[j] may differ
-    per tensor). Fused sum(x*y, dim)."""
+    """triton_foreach_prodsum grouped by per-tensor dim value."""
     results: list[Tensor] = [None] * len(ts)
     for dval in sorted(set(dims)):
         idx = [j for j, d in enumerate(dims) if d == dval]

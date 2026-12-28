@@ -1,33 +1,4 @@
-"""Fused Triton kernels for dim-reductions -- a torch.sum fallback for foreach paths.
-
-Drop-in replacement for the ``[torch.sum(t, dim=..., keepdim=...) for t in tensors]``
-pattern used in the foreach optimizer paths (analogous to ``torch._foreach_sum`` but
-with ``dim`` / ``keepdim`` support and a real fused single-pass reduction).
-
-Supported:
-  * single int ``dim`` (negative allowed), any tensor rank >= 1
-  * fp16 / bf16 / fp32 / fp64 inputs
-      - fp16/bf16/fp32 accumulate in fp32 (matches torch's CUDA sum behavior)
-      - fp64 accumulates in fp64
-  * ``keepdim=True`` and ``keepdim=False``
-  * foreach fusion: every list -- same shape or not -- is reduced with grouped
-    persistent launches, one per (dtype, device) bucket split into at most two
-    launches (row class + col class), via device-side size tables + pointer tables
-    (like ``torch._foreach_*``; see ``fh_grouped`` and the Triton grouped-GEMM
-    tutorial). Single-element lists use the dedicated single-tensor kernels.
-
-Fallbacks (no error, torch is used instead):
-  * CPU tensors, non-contiguous tensors, complex / int / bool dtypes
-  * tuple/list ``dim`` (multi-axis reductions)
-  * empty reductions (``dim_size == 0`` or ``inner_size == 0``)
-  * 0-dim tensors
-
-Layout note:
-  A reduction over ``dim`` of a contiguous tensor is a view as (outer, dim, inner) with
-  ``outer = numel(shape[:dim])`` and ``inner = numel(shape[dim+1:])``.
-    * ``inner == 1``  -> contiguous row reduction  (``_sum_row_kernel``, e.g. last-dim sums)
-    * ``inner > 1``   -> strided column reduction  (``_sum_col_kernel``, e.g. dim=0 sums)
-"""
+"""Fused torch.sum(dim, keepdim). Row/col kernels; grouped persistent launches per (dtype, device) bucket. Fallback: torch for CPU / non-contig / tuple dim / empty / 0-dim."""
 
 from __future__ import annotations
 
@@ -35,18 +6,12 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import _acc_dtype, _dim_out_shape, _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table, _resolve_dim, _triton_ok
 
 __all__ = ["triton_vector_sum", "triton_foreach_sum"]
 
 
-def _acc_dtype(dtype: torch.dtype):
-    """Accumulation dtype: fp64 for fp64 inputs, fp32 otherwise (matches torch CUDA)."""
-    return tl.float64 if dtype == torch.float64 else tl.float32
-
-
-# kernels
 
 @triton.jit
 def _sum_row_kernel(
@@ -101,10 +66,7 @@ def _sum_row_grouped_kernel(
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
 ):
-    """Grouped persistent row reduction (inner == 1) over tensors of *different*
-    shapes. One fixed grid of NUM_SM CTAs; each CTA walks the group list on device
-    (tutorial grouped-GEMM pattern). Per-group meta row (int32, 2 values):
-    rows, dim_size. One tile per row; BLOCK is sized from the max dim_size."""
+    """Grouped persistent row sum; int32 meta: rows, dim_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -142,10 +104,7 @@ def _sum_col_grouped_kernel(
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
 ):
-    """Grouped persistent column reduction (inner > 1) over tensors of *different*
-    shapes. Per-group meta row (int32, 3 values): rows, dim_size, inner_size.
-    Tiles per group: rows * cdiv(inner_size, BLOCK_I); contiguous inputs assumed.
-    BLOCK_I is sized from the max inner_size across groups."""
+    """Grouped persistent col sum; int32 meta: rows, dim_size, inner_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -179,7 +138,6 @@ def _sum_col_grouped_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
             out_shape) -> torch.Tensor:
@@ -206,21 +164,13 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
     return out
 
 
-def _out_shape(x: torch.Tensor, d: int):
-    out_shape = list(x.shape)
-    out_shape[d] = 1
-    return out_shape
-
-
 def _grouped_sum(
     tensors: list[torch.Tensor],
     members: list[int],
     dim: int,
     keepdim: bool,
 ) -> dict[int, torch.Tensor]:
-    """Grouped persistent sum over tensors that may have *different* shapes
-    (same dtype/device, contiguous, non-empty reduction). Two launches at most
-    (row class + col class). Returns {member index: result} with keepdim applied."""
+    """Grouped persistent sum over differing shapes; at most two launches (row + col)."""
     device = tensors[members[0]].device
     dtype = tensors[members[0]].dtype
     tl_dtype = _TL_DTYPE[dtype]
@@ -270,19 +220,13 @@ def _grouped_sum(
             for i, r in zip(members, resolved)}
 
 
-# public API
 
 def triton_vector_sum(
     x: torch.Tensor,
     dim: int = -1,
     keepdim: bool = False,
 ) -> torch.Tensor:
-    """
-    ``torch.sum`` with a fused Triton reduction (dim-aware, foreach-friendly).
-
-    Falls back to ``torch.sum`` for CPU / non-contiguous / non-float inputs, tuple
-    dims, 0-dim tensors, and empty reductions.
-    """
+    """torch.sum(dim, keepdim) with fused Triton reduction; torch fallback for CPU / non-contig / tuple dim / empty / 0-dim."""
     if isinstance(dim, (tuple, list)) or not _triton_ok(x) or x.dim() == 0:
         return torch.sum(x, dim=dim, keepdim=keepdim)
 
@@ -290,7 +234,7 @@ def triton_vector_sum(
     if dim_size == 0 or inner_size == 0:
         return torch.sum(x, dim=dim, keepdim=keepdim)
 
-    out_shape = _out_shape(x, d)
+    out_shape = _dim_out_shape(x, d)
     out = _launch(x, d, dim_size, inner_size, out_shape)
     return out if keepdim else out.squeeze(d)
 
@@ -300,15 +244,7 @@ def triton_foreach_sum(
     dim: int = -1,
     keepdim: bool = False,
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_sum``-style list API with ``dim`` / ``keepdim`` support.
-
-    All valid tensors fuse into grouped persistent launches -- one per (dtype, device)
-    bucket, split into at most two launches (row class + col class) -- regardless of
-    whether their shapes match (heterogeneous-shape support; see ``fh_grouped``).
-    Single-element lists (and single-member buckets) route to ``triton_vector_sum``;
-    tensors Triton cannot handle fall back to ``torch.sum``.
-    """
+    """List torch.sum: grouped persistent launches per (dtype, device) bucket, row/col classes; torch fallback per tensor."""
     if not tensors:
         return []
     if len(tensors) == 1:

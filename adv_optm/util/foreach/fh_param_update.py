@@ -10,15 +10,7 @@ from .triton import triton_foreach_sr_apply_
 
 
 def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
-    """
-    torch._foreach requires homogeneous operand types. A per-param wd list can
-    mix 0-dim Tensors (matrix params, whenever decay_factor is a tensor) with
-    Python floats (vector params zeroed by scale_wd), which crashes
-    torch._foreach_mul/addcmul_ with a TypeError. Convert float entries to
-    0-dim fp32 tensors in that case (0-dim tensors behave like scalars in type
-    promotion, so bf16/fp16 params are unaffected; all-float and all-tensor
-    lists are returned unchanged to keep the fast paths).
-    """
+    """Homogenize mixed Tensor/float wd lists: floats -> 0-dim fp32 tensors (one batched H2D). All-float / all-Tensor lists returned unchanged."""
     if not any(isinstance(v, Tensor) for v in vals):
         return vals
     if all(isinstance(v, Tensor) for v in vals):
@@ -36,7 +28,7 @@ def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
 
 
 def _wd_active(scaled) -> bool:
-    """True when a (possibly per-param) wd/cwd value carries a non-None entry."""
+    """True when a (possibly per-param) wd/cwd value has a non-None entry."""
     if scaled is None:
         return False
     if isinstance(scaled, (list, tuple)):
@@ -45,9 +37,7 @@ def _wd_active(scaled) -> bool:
 
 
 def _pick_wd_form(scaled_wd) -> str | None:
-    """Standard-wd op form for the FULL non-None wd list: 'alpha' (uniform
-    floats) / 'mulsub' (non-uniform floats or Tensor values) / None. Chosen
-    from the full list so fused and fallback paths apply the same op."""
+    """Wd op form from the FULL list: 'alpha' (uniform floats) / 'mulsub' (else) / None, so fused and fallback paths apply the same op."""
     if scaled_wd is None:
         return None
     vals = list(scaled_wd) if isinstance(scaled_wd, (list, tuple)) else [scaled_wd]
@@ -68,9 +58,7 @@ def _apply_wd_fixed_form(
     wd_target_list: list | None,
     idx: list[int],
 ) -> None:
-    """Standard wd on the subset ``idx`` with the op form FIXED by ``wd_form``
-    (from the full list), so a fused-path subset stays bitwise-identical to
-    the non-fused path. Mirrors _apply_weight_decay's branch structure."""
+    """Standard wd on subset idx with op form FIXED by wd_form (from the full list)."""
     wd_list = (
         list(scaled_wd) if isinstance(scaled_wd, (list, tuple)) else [scaled_wd] * len(params)
     )
@@ -107,9 +95,7 @@ def _apply_weight_decay(
     cwd_target: Tensor | None = None,
     anchors: list[torch.Tensor] | tuple[Tensor, ...] | None = None,
 ) -> None:
-    """
-    Apply decoupled weight decay (Standard and/or Centered) independently.
-    """
+    """Apply standard and/or centered decoupled weight decay independently."""
     cautious = group.get('cautious_wd', False)
 
     # Normalize targets to lists. A single Tensor is broadcast to all params:
@@ -270,38 +256,7 @@ def foreach_apply_parameter_update(
     anchors: list[torch.Tensor] | tuple[Tensor, ...] | None = None,
     random_int_tensors: list[Tensor | None] | None = None,
 ) -> None:
-    """
-    Applies decoupled weight decay (standard, cautious, centered) and the final
-    parameter update to p in-place.
-    Using torch._foreach ops.
-
-    Args:
-        p: The parameter tensor whose data (p) will be updated.
-        group: The parameter group dictionary (must contain "weight_decay").
-        update: The pre-calculated update tensor (e.g., scaled gradient or momentum term).
-        lr: The current learning rate.
-        wd: Optional float value for weight decay, if another value other than group["weight_decay"] is needed.
-        decoupled: Whenever to use the true decoupled weight decay.
-        random_int_tensors: Optional pre-generated random int tensors for
-            stochastic rounding, aligned with `params` (None entries for
-            non-bf16 params). Used by the SignSGD foreach path to pre-draw
-            SR noise interleaved with the SSO noise draws (RNG order must
-            mirror the reference); when absent, noise is drawn per param
-            inside copy_stochastic_ instead.
-        wd_scaler: A multiplier/tensor to scale the calculated wd/cwd magnitude (e.g. for Fisher Adam WD).
-
-    Note:
-        bf16 stochastic rounding (``self.stochastic_rounding``) is applied here:
-        bf16 params are upcast to fp32, decayed and updated there, then
-        stochastic-rounded back. When ``random_int_tensors`` is provided
-        (SignSGD's foreach path), it is used instead of drawing inside
-        copy_stochastic_, so the seeded generator is consumed in the same
-        per-param order as the non-foreach reference.
-        The common case (bf16 CUDA params, standard non-cautious wd, no
-        centered wd) takes a fused Triton path (fh_sr_apply): no fp32 upcast
-        temps. Centered wd, cautious wd, wd_scaler (fisher_wd), fp64 and
-        non-CUDA/non-contiguous buckets fall back to the upcast path.
-    """
+    """Apply decoupled/cautious/centered wd + final update in-place (torch._foreach ops). bf16 SR: upcast to fp32, decay/update there, stochastic-round back (pre-drawn noise when random_int_tensors given). Common bf16 case takes the fused Triton SR path."""
     wd = group["weight_decay"] if wd is None else wd
     cwd = group.get("centered_wd", 0.0)
     scaled_wd_group = group.get("scaled_wd", False)

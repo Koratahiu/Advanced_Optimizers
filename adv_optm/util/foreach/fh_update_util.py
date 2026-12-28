@@ -12,20 +12,7 @@ def _foreach_get_fisher_wd_scaler(
     atan2: bool = False,
     eps: float | list[torch.Tensor] | tuple[torch.Tensor, ...] | None = None,
 ) -> tuple | None:
-    """
-    Calculates the Fisher weight decay scaler using foreach ops, mirroring
-    util.update_util._get_fisher_wd_scaler per parameter:
-
-      - atan2 branch: atan2(stored_scaler, denom) * 4/pi with clip_coef = 1.
-        The stored scaler (state['wd_scaler']) is initialized to 1.0 by
-        _init_fisher_wd_scaler and never updated, so this is atan2(1.0, denom).
-      - else: 1 / (denom + eps), then clip the coefficient so the RMS of
-        params * scaler is at least 1.
-
-    eps may be a float or a per-param list of tensors (e.g. adaptive eps).
-    Returns full-shape per-param tensors (the reference multiplies them
-    elementwise into the decay target via addcmul_).
-    """
+    """Fisher wd scaler (foreach): atan2 branch -> atan2(1, denom)*4/pi; else 1/(denom+eps) with RMS clip. Returns full-shape per-param tensors."""
     if not group.get('fisher_wd', False):
         return None
 

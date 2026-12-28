@@ -8,16 +8,7 @@ import torch
 
 
 def group_by_device_dtype(params: list[torch.Tensor], *lists: list[Any] | None) -> dict:
-    """
-    Groups parallel per-param lists into buckets keyed by (device, dtype),
-    mirroring torch._foreach_'s requirement that one list shares a single
-    device/dtype.
-
-    ``params`` supplies the keys AND is returned as the first bucket (so the
-    caller can unpack ``(g_params, *g_lists)``); every entry of ``*lists``
-    must be aligned with ``params`` (or ``None``, treated as an all-None
-    list). Buckets preserve parameter order.
-    """
+    """Bucket parallel per-param lists by (device, dtype); params is the first bucket, lists aligned with params (None -> all-None). Order preserved."""
     groups: dict[tuple[torch.device, torch.dtype], list[list]] = {}
     for i, p in enumerate(params):
         key = (p.device, p.dtype)

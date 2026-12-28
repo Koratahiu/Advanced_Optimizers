@@ -1,21 +1,4 @@
-"""Fused Triton kernels for in-place atan2 over tensor lists -- a torch.atan2_ fallback
-for foreach paths.
-
-Drop-in replacement for the ``[a.atan2_(b) for a, b in zip(xs, ys)]`` pattern used in the
-foreach optimizer paths (analogous to ``torch._foreach_atan2_`` but with a real fused
-single-pass elementwise kernel and in-place semantics).
-
-Supported:
-  * fp16 / bf16 / fp32 / fp64 inputs
-      - fp16/bf16/fp32 compute in fp32 (matches torch's CUDA elementwise behavior)
-      - fp64 computes in fp64
-  * foreach fusion: pairs of tensors that share shape/dtype/device/strides are processed
-    with a single kernel launch via device-side pointer tables.
-
-Fallbacks (no error, torch is used instead, per pair):
-  * CPU tensors, non-contiguous tensors, complex / int / bool dtypes
-  * shape or dtype mismatch between x and y
-"""
+"""Fused in-place atan2_ (fp32 opmath; fp64 for fp64 inputs). Fallback: torch per pair."""
 
 from __future__ import annotations
 
@@ -44,7 +27,6 @@ def _pair_ok(x: torch.Tensor, y: torch.Tensor) -> bool:
     )
 
 
-# kernels
 
 @triton.jit
 def _atan2_kernel(
@@ -89,7 +71,6 @@ def _atan2_fused_kernel(
     tl.store(x_ptr + offs, r.to(DTYPE), mask=m)
 
 
-# helpers
 
 def _launch(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Single-pair in-place launch. Returns x (modified in place)."""
@@ -104,18 +85,12 @@ def _launch(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return x
 
 
-# public API
 
 def triton_vector_atan2_(
     x: torch.Tensor,
     y: torch.Tensor,
 ) -> torch.Tensor:
-    """
-    In-place ``x.atan2_(y)`` with a fused Triton elementwise kernel.
-
-    Falls back to ``Tensor.atan2_`` for CPU / non-contiguous / non-float inputs,
-    and for shape/dtype mismatches between x and y.
-    """
+    """In-place x.atan2_(y) with fused Triton kernel; torch fallback for CPU / non-contig / mismatch."""
     if not _pair_ok(x, y):
         return x.atan2_(y)
     return _launch(x, y)
@@ -125,13 +100,7 @@ def triton_foreach_atan2_(
     xs: list[torch.Tensor],
     ys: list[torch.Tensor],
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_atan2_``-style in-place list API: ``xs[i].atan2_(ys[i])`` for all i.
-
-    Pairs sharing shape/dtype/device/strides are grouped; each group with >1 member is
-    processed with a single fused kernel launch (device-side pointer tables). Groups of
-    one, and pairs Triton cannot handle, fall back to ``Tensor.atan2_`` per pair.
-    """
+    """List in-place atan2_: groups sharing shape/dtype/device/strides fuse into one launch."""
     if not xs:
         return xs
 

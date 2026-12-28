@@ -1,40 +1,4 @@
-"""Fused Triton kernels for mean reductions -- a torch.mean fallback for foreach paths.
-
-Drop-in replacement for the ``torch.mean`` / ``torch._foreach_mean`` patterns used in the
-foreach optimizer paths (``torch._foreach_mean`` does not exist in torch). Mirrors ``fh_sum`` but divides by the reduction size inside the kernel, so
-the whole mean is a single fused pass over memory.
-
-Supported:
-  * ``dim=None`` (global mean, like ``torch._foreach_mean``) and single int ``dim``
-    (negative allowed), any tensor rank >= 1
-  * fp16 / bf16 / fp32 / fp64 inputs
-      - fp16/bf16/fp32 accumulate in fp32 (matches torch's CUDA mean behavior)
-      - fp64 inputs (or ``dtype=torch.float64`` output) accumulate in fp64
-  * ``keepdim=True`` / ``keepdim=False`` (with ``dim=None`` the scalar mean is reshaped
-    to all-ones shape, mirroring ``torch.mean``)
-  * ``dtype=`` output-cast argument (like ``torch.mean``)
-  * foreach fusion: every list is reduced with fused launches regardless of shapes.
-    Global means (``dim=None``) of differently sized tensors fuse into two launches
-    (device-side numel table + chunked two-pass reduction); int-dim means fuse into
-    grouped persistent launches -- one per (dtype, device) bucket split into at most
-    two launches (row class + col class) -- via device-side size tables + pointer
-    tables (see ``fh_grouped`` and the Triton grouped-GEMM tutorial). Single-element
-    lists use the dedicated single-tensor kernels.
-
-Fallbacks (no error, torch is used instead):
-  * CPU tensors, non-contiguous tensors, complex / int / bool dtypes
-  * tuple/list ``dim`` (multi-axis reductions)
-  * empty reductions (``dim_size == 0`` or ``inner_size == 0``, ``numel == 0`` -> NaN)
-  * 0-dim tensors
-  * unsupported ``dtype`` values
-
-Layout note:
-  A reduction over ``dim`` of a contiguous tensor is a view as (outer, dim, inner) with
-  ``outer = numel(shape[:dim])`` and ``inner = numel(shape[dim+1:])``.
-    * ``inner == 1``  -> contiguous row reduction  (``_mean_row_kernel``, e.g. last-dim means)
-    * ``inner > 1``   -> strided column reduction  (``_mean_col_kernel``, e.g. dim=0 means)
-    * ``dim=None``    -> chunked two-pass full reduction (``_mean_full_*_kernels``)
-"""
+"""Fused torch.mean(dim, keepdim, dtype) + square=True (fused x*x, bitwise when _square_supported). Global mean: two-pass numel-table reduction. Fallback: torch (square falls back to torch.mean(x*x))."""
 
 from __future__ import annotations
 
@@ -42,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import _dim_out_shape, _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table, _resolve_dim, _triton_ok
 
 __all__ = ["triton_vector_mean", "triton_foreach_mean"]
@@ -64,7 +28,6 @@ def _torch_acc_dtype(in_dtype: torch.dtype, out_dtype: torch.dtype) -> torch.dty
     return torch.float64 if _acc_dtype(in_dtype, out_dtype) == tl.float64 else torch.float32
 
 
-# kernels
 
 @triton.jit
 def _mean_row_kernel(
@@ -183,10 +146,7 @@ def _mean_row_grouped_kernel(
     ACC: tl.constexpr,
     SQUARE: tl.constexpr,
 ):
-    """Grouped persistent row reduction (inner == 1) over tensors of *different*
-    shapes. One fixed grid of NUM_SM CTAs; each CTA walks the group list on device
-    (tutorial grouped-GEMM pattern). Per-group meta row (int32, 2 values):
-    rows, dim_size. One tile per row; BLOCK is sized from the max dim_size."""
+    """Grouped persistent row mean; int32 meta: rows, dim_size. OUT_DTYPE may differ from DTYPE (dtype= cast): cast out-pointer with OUT_DTYPE."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -233,10 +193,7 @@ def _mean_col_grouped_kernel(
     ACC: tl.constexpr,
     SQUARE: tl.constexpr,
 ):
-    """Grouped persistent column reduction (inner > 1) over tensors of *different*
-    shapes. Per-group meta row (int32, 3 values): rows, dim_size, inner_size.
-    Tiles per group: rows * cdiv(inner_size, BLOCK_I); contiguous inputs assumed.
-    BLOCK_I is sized from the max inner_size across groups."""
+    """Grouped persistent col mean; int32 meta: rows, dim_size, inner_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -274,11 +231,10 @@ def _mean_col_grouped_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
             out_shape, out_dtype, square: bool = False) -> torch.Tensor:
-    """Single-tensor int-dim launch. Output is written flat as (outer, inner)."""
+    """Single-tensor int-dim mean launch; output written flat as (outer, inner)."""
     out = torch.empty(out_shape, device=x.device, dtype=out_dtype)
     outer = out.numel() // inner_size if inner_size else 0
     acc = _acc_dtype(x.dtype, out_dtype)
@@ -306,12 +262,6 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
     return out
 
 
-def _out_shape(x: torch.Tensor, d: int):
-    out_shape = list(x.shape)
-    out_shape[d] = 1
-    return out_shape
-
-
 # Device numel-table cache for the global-mean path (same idea as _PTR_TABLE_CACHE in
 # fh_norm: keyed by exact contents, so a cached table is only reused for the identical
 # tensor-size list -- always correct).
@@ -331,8 +281,7 @@ def _get_numel_table(numels: list[int], device) -> torch.Tensor:
 
 
 def _launch_full(tensors: list[torch.Tensor], out_dtype) -> list[torch.Tensor]:
-    """Global mean (dim=None) for a list of tensors, fused into two launches regardless
-    of differing sizes. Returns one 0-dim tensor per input tensor."""
+    """Global mean for a list, fused into two launches; one 0-dim tensor per input."""
     n = len(tensors)
     device = tensors[0].device
     numels = [t.numel() for t in tensors]
@@ -363,15 +312,7 @@ def _supported(x: torch.Tensor, dtype) -> bool:
 
 
 def _square_supported(x: torch.Tensor, out_dtype) -> bool:
-    """Whether ``mean(x*x)`` can fuse the square into the mean kernels bitwise.
-
-    The fused kernel squares in the ACC dtype and rounds to the storage dtype
-    before accumulating. torch computes ``t * t`` in fp32 opmath (fp32/bf16/fp16)
-    or fp64 (fp64). bf16/fp16 products are exact in both fp32 and fp64, fp64
-    products are exact in fp64 ACC, fp32 products are exact in fp32 ACC -- so
-    the only broken case is fp32 input with fp64 accumulation (the kernel would
-    square in fp64 instead of torch's fp32 opmath).
-    """
+    """Whether mean(x*x) can fuse the square bitwise: only fp32-in + fp64-acc breaks (kernel would square in fp64, torch uses fp32 opmath)."""
     if x.dtype not in _TL_DTYPE:
         return False
     if x.dtype == torch.float32 and out_dtype == torch.float64:
@@ -387,9 +328,7 @@ def _grouped_mean(
     keepdim: bool,
     square: bool = False,
 ) -> dict[int, torch.Tensor]:
-    """Grouped persistent mean over tensors that may have *different* shapes
-    (same input dtype/device, contiguous, non-empty reduction). Two launches at most
-    (row class + col class). Returns {member index: result} with keepdim applied."""
+    """Grouped persistent mean over differing shapes; at most two launches (row + col)."""
     device = tensors[members[0]].device
     dtype = tensors[members[0]].dtype
     tl_dtype = _TL_DTYPE[dtype]
@@ -442,7 +381,6 @@ def _grouped_mean(
             for i, r in zip(members, resolved)}
 
 
-# public API
 
 def triton_vector_mean(
     x: torch.Tensor,
@@ -451,19 +389,7 @@ def triton_vector_mean(
     dtype: torch.dtype | None = None,
     square: bool = False,
 ) -> torch.Tensor:
-    """
-    ``torch.mean`` with a fused Triton reduction (dim-aware, foreach-friendly).
-
-    ``dim=None`` computes the global mean (like ``torch._foreach_mean`` for one tensor);
-    with ``keepdim=True`` the scalar is reshaped to all-ones shape (torch semantics).
-    ``square=True`` folds ``x * x`` into the reduction (no full-size product temp);
-    the kernel squares in the ACC dtype and rounds to the storage dtype before
-    accumulating, bitwise-equal to ``torch.mean(x * x, ...)`` whenever
-    ``_square_supported`` holds (it gates the one mismatching case: fp32 in + fp64 acc).
-    Falls back to ``torch.mean`` for CPU /
-    non-contiguous / non-float inputs, tuple dims, 0-dim tensors, empty reductions, and
-    unsupported ``dtype`` values.
-    """
+    """torch.mean with fused Triton reduction. square=True folds x*x in (bitwise when _square_supported); torch fallback otherwise."""
     if not _supported(x, dtype):
         return torch.mean(x, dim=dim, keepdim=keepdim, dtype=dtype)
     if square:
@@ -489,7 +415,7 @@ def triton_vector_mean(
         return torch.mean(x * x if square else x, dim=dim, keepdim=keepdim, dtype=dtype)
 
     out_dtype = dtype if dtype is not None else x.dtype
-    out = _launch(x, d, dim_size, inner_size, _out_shape(x, d), out_dtype, square=square)
+    out = _launch(x, d, dim_size, inner_size, _dim_out_shape(x, d), out_dtype, square=square)
     return out if keepdim else out.squeeze(d)
 
 
@@ -500,19 +426,7 @@ def triton_foreach_mean(
     dtype: torch.dtype | None = None,
     square: bool = False,
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_mean``-style list API with optional ``dim`` / ``keepdim`` / ``dtype``.
-
-    All valid tensors fuse into grouped persistent launches -- one per (dtype, device)
-    bucket, split into at most two launches (row class + col class) -- regardless of
-    whether their shapes match (heterogeneous-shape support; see ``fh_grouped``).
-    Global means (``dim=None``) of differently sized tensors fuse into two launches
-    via the numel-table kernels. Single-element lists (and single-member buckets)
-    route to ``triton_vector_mean``; tensors Triton cannot handle fall back to
-    ``torch.mean``. ``square=True`` folds ``t * t`` into the reduction (no full-size
-    product temp; bitwise per ``_square_supported``, others fall back to
-    ``torch.mean(t * t, ...)``).
-    """
+    """List torch.mean: grouped persistent launches per (dtype, device) bucket, row/col classes; global mean via numel-table. square=True folds x*x in."""
     if not tensors:
         return []
     if len(tensors) == 1:

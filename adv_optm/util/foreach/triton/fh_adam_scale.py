@@ -1,13 +1,4 @@
-"""Fused Adam/Adopt adaptive scaling, bitwise vs the torch op chain.
-
-    denom = sqrt(v)/sbc2 [+ eps];   out = f(in, denom) * step    (f = div | atan2)
-
-One grouped launch over heterogeneous shapes, no full-size denom temp.
-Bitwise parity requires: tl.fdiv(ieee_rounding=True) for both divisions
-(torch._foreach_div_ with a float list does true division, unlike t / float
-reciprocal-mul) and .to(DTYPE) rounding after EVERY intermediate (torch
-materializes denom/update after each op). fp64 unsupported.
-"""
+"""Fused Adam/Adopt scaling, bitwise vs the torch chain: denom = sqrt(v)/sbc2 [+ eps]; out = f(in, denom) * step (f = div | atan2). One grouped launch, no denom temp. Requires tl.fdiv(ieee_rounding=True) and .to(DTYPE) rounding after every intermediate. fp64 unsupported."""
 
 from __future__ import annotations
 
@@ -81,9 +72,7 @@ def triton_foreach_adam_scale_(
     steps: list[float],
     use_atan2: bool,
 ) -> None:
-    """Fused adaptive scaling (see module docstring). All lists index-aligned;
-    ``ins`` may alias ``outs`` (tile-local load-before-store). fp64 unsupported
-    -- callers gate and fall back to the torch op chain."""
+    """Fused adaptive scaling (see module docstring). Lists index-aligned; ins may alias outs (tile-local load-before-store). fp64 unsupported."""
     if not ins:
         return
     buckets: dict = {}

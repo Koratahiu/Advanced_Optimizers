@@ -7,12 +7,7 @@ from .triton import triton_foreach_dot, triton_foreach_norm, triton_foreach_prod
 # foreach version of adv_optm\util\OrthoGrad.py
 
 def _foreach_orthogonalize_gradient(p: list[torch.Tensor], grad: list[torch.Tensor], mode: str) -> list[torch.Tensor]:
-    """
-    Projects the gradient `grad` to be orthogonal to the parameter `p`.
-    Supports three modes: 'flattened' (vectorized), 'iterative' (matrix-wise),
-    and 'per_row' (row-wise single pass).
-    use torch._foreach ops.
-    """
+    """Project grad orthogonal to param: 'flattened' / 'iterative' / 'per_row' / 'disabled'."""
     if mode == 'disabled':
         return grad
     elif mode == 'flattened':
@@ -32,15 +27,7 @@ def foreach_per_row_ortho_project(
     params: list[torch.Tensor],
     grads: list[torch.Tensor],
 ) -> list[torch.Tensor]:
-    """
-    Row-wise OrthoGrad (foreach): projects each row of the gradient to be
-    orthogonal to the corresponding row of the parameter matrix in a single
-    pass, preserving the original per-row gradient magnitude.
-    Uses torch._foreach ops and fused Triton foreach reduction kernels
-    (tensors are grouped by shape inside the triton kernels, so differing
-    matrix widths/heights still fuse when shapes match).
-    Vector tensors fall back to the flattened foreach version.
-    """
+    """Row-wise OrthoGrad: per-row projection preserving per-row grad magnitude; vectors fall back to flattened."""
     vec_params, vec_grads = [], []
     mat_params, mat_grads = [], []
     is_vec_flags = []

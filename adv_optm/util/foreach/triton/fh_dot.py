@@ -1,34 +1,4 @@
-"""Fused Triton kernels for vector dot products -- a torch.dot fallback for foreach paths.
-
-Drop-in replacement for the ``[torch.dot(x, y) for x, y in zip(x_list, y_list)]``
-pattern used in the foreach optimizer paths (there is no ``torch._foreach_dot`` in
-torch, so this provides the same fused list semantics).
-
-Supported:
-  * ``(n,) . (n,) -> scalar`` (0-dim output) with arbitrary strides on both inputs,
-    so strided views / slices (e.g. ``W[:, i]`` columns) work without materializing
-    a copy
-  * fp16 / bf16 / fp32 / fp64 inputs:
-      - fp16/bf16/fp32: operands are cast to fp32 before the product and accumulated
-        in fp32, matching torch's CUDA dot behavior (Triton does
-        not auto-promote low-precision elementwise math)
-      - fp64 accumulates in fp64
-  * foreach fusion: every list -- same length or not -- is dotted with grouped
-    persistent launches, one per (dtype, device) bucket, via device-side size/stride
-    tables + pointer tables (like ``torch._foreach_*``; see ``fh_grouped`` and the
-    Triton grouped-GEMM tutorial). Single-element lists use the dedicated
-    single-pair kernel.
-
-Fallbacks (no error, ``torch.dot`` is used instead):
-  * CPU tensors, complex / int / bool dtypes
-  * non-1-D operands, mismatched shapes, empty vectors (n == 0; torch.dot returns 0)
-
-Tolerances:
-  Results match ``torch.dot`` to ~1e-6 relative for well-conditioned fp32 dot
-  products (~1e-3 fp16 / ~1e-2 bf16); near-zero dot products carry the usual
-  accumulation-order noise (~1e-5 * sum(|x*y|) absolute for fp32), so compare with a
-  mixed abs/rel tolerance -- never bitwise.
-"""
+"""Fused torch.dot. Operands cast to fp32 before the product (Triton does not auto-promote). ~1e-6 fp32 rel; near-zero dots need mixed abs/rel tolerance, never bitwise."""
 
 from __future__ import annotations
 
@@ -36,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import _acc_dtype, _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table
 
 __all__ = ["triton_dot", "triton_foreach_dot"]
@@ -44,12 +14,6 @@ __all__ = ["triton_dot", "triton_foreach_dot"]
 _DOT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
-def _acc_dtype(dtype: torch.dtype):
-    """Accumulation dtype: fp64 for fp64 inputs, fp32 otherwise (matches torch CUDA)."""
-    return tl.float64 if dtype == torch.float64 else tl.float32
-
-
-# kernels
 
 @triton.jit
 def _dot_kernel(
@@ -83,12 +47,7 @@ def _dot_grouped_kernel(
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
 ):
-    """Grouped persistent dot over a list of pairs with *different* lengths/strides.
-
-    One fixed grid of NUM_SM CTAs; each CTA walks the group list on device (tutorial
-    grouped-GEMM pattern). Per-group meta row (int32, 3 values):
-      n, stride_x, stride_y. One tile per group; BLOCK is sized from the max n and
-    per-group masks handle shorter vectors."""
+    """Grouped persistent dot over pairs of differing length/stride."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -120,7 +79,6 @@ def _dot_grouped_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _dot_ok(x: torch.Tensor, y: torch.Tensor) -> bool:
     """True when the pair can be handled by the Triton kernels."""
@@ -154,8 +112,7 @@ def _grouped_dot(
     x_tensors: list[torch.Tensor],
     y_tensors: list[torch.Tensor],
 ) -> list[torch.Tensor]:
-    """One grouped persistent launch over pairs that may have *different*
-    lengths/strides (same dtype/device). Returns one scalar per pair."""
+    """Grouped persistent dot over differing lengths/strides; one scalar per pair."""
     n_pairs = len(x_tensors)
     device = x_tensors[0].device
     dtype = x_tensors[0].dtype
@@ -181,16 +138,9 @@ def _grouped_dot(
     return outs
 
 
-# public API
 
 def triton_dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """
-    ``torch.dot`` with a fused Triton kernel.
-
-    Falls back to ``torch.dot`` for CPU / complex / int / bool inputs, non-1-D
-    operands, mismatched or empty shapes. Strided inputs (views / slices) are
-    consumed as-is.
-    """
+    """torch.dot with fused Triton kernel; torch fallback for CPU / non-1D / mismatch / empty."""
     if not _dot_ok(x, y):
         return torch.dot(x, y)
 
@@ -203,14 +153,7 @@ def triton_foreach_dot(
     x_list: list[torch.Tensor] | tuple[torch.Tensor, ...],
     y_list: list[torch.Tensor] | tuple[torch.Tensor, ...],
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_dot``-style list API (which does not exist in torch).
-
-    All valid pairs fuse into grouped persistent launches -- one per (dtype, device)
-    bucket -- regardless of whether their lengths/strides match (heterogeneous-shape
-    support; see ``fh_grouped``). Single-element lists (and single-member buckets)
-    route to ``triton_dot``; pairs Triton cannot handle fall back to ``torch.dot``.
-    """
+    """List torch.dot: grouped persistent launches per (dtype, device) bucket; torch fallback per pair."""
     if not x_list:
         return []
     if len(x_list) != len(y_list):

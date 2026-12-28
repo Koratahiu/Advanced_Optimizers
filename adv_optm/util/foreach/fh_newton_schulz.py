@@ -1,21 +1,4 @@
-"""Grouped Newton-Schulz orthogonalization for the foreach Muon/AdaMuon paths.
-
-List API mirror of ``Muon_util._newton_schulz_iteration`` (quintic) and its CANS
-variant, fused via ``triton_foreach_baddbmm``: instead of 15 ``addmm``/``baddbmm``
-launches per parameter per step, the whole list runs 3 grouped persistent launches
-per step regardless of how many parameters there are.
-
-Semantics per matrix mirror the reference exactly:
-  * bf16 cast, transpose view when rows > cols, spectral-norm normalization
-    (foreach norm/clamp/div -- bitwise identical to the reference); the
-    transposed views are consumed via strides by fh_baddbmm (no copy)
-  * quintic: A = X @ X^T; B = b*A + c*(A@A); X' = a*X + B@X
-  * CANS: per-matrix dynamic (c1, c3) from the evolving singular-value bounds
-  * transpose back + cast to the input dtype
-
-Only 2-D inputs are supported (Muon_adv/AdaMuon_adv flatten conv/4-D params to
-2-D before calling); heterogeneous shapes across the list are fine.
-"""
+"""Grouped Newton-Schulz (quintic + CANS) for foreach Muon/AdaMuon via triton_foreach_baddbmm: 3 grouped launches/step vs 15 per-param launches. 2-D inputs only; heterogeneous shapes fine."""
 
 from __future__ import annotations
 
@@ -38,15 +21,7 @@ def foreach_newton_schulz(
     cns: bool = False,
     cns_a_bound: float | None = None,
 ) -> list[torch.Tensor]:
-    """
-    foreach analogue of ``Muon_util._newton_schulz_iteration`` over a list of 2-D
-    matrices. Per-matrix scalar parameters mirror ``newton_schulz()``: ``eps=None``
-    -> ``1/sqrt(numel)``, ``cns_a_bound=None`` -> max(baseline, Marchenko-Pastur)
-    bound. Note: like the reference, bf16 inputs are consumed in place (the
-    normalization ``div_`` mutates them).
-
-    Returns a list of tensors with the same shapes/dtypes as ``G_list``.
-    """
+    """foreach analogue of Muon_util._newton_schulz_iteration over 2-D matrices; bf16 inputs consumed in place (like the reference)."""
     if not G_list:
         return []
     for g in G_list:

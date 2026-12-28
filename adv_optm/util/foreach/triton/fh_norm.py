@@ -1,34 +1,4 @@
-"""Fused Triton kernels for dim-aware vector norms over tensor lists.
-
-Drop-in replacement for the ``[torch.linalg.vector_norm(u, ord=..., dim=..., keepdim=...) for u in tensors]``
-pattern used in the foreach optimizer paths (analogous to ``torch._foreach_norm`` but with
-``dim`` / ``keepdim`` support and a real fused single-pass reduction).
-
-Supported:
-  * ``ord`` in {2, 'fro', float('inf')}  (L2 / L-inf)
-  * negative dims, any tensor rank >= 1
-  * fp16 / bf16 / fp32 / fp64 inputs (accumulation in fp32 for low-precision dtypes)
-  * ``keepdim=True`` and ``keepdim=False``
-  * foreach fusion: every list -- same shape or not -- is reduced with grouped
-    persistent launches, one per (dtype, device) bucket split into at most two
-    launches (row class + col class), via device-side size tables + pointer tables
-    (like ``torch._foreach_*``; see ``fh_grouped`` and the Triton grouped-GEMM
-    tutorial). Single-element lists use the dedicated single-tensor kernels.
-  * split-row reduction: a row reduction whose tile count under-subscribes the GPU
-    (few rows, e.g. full-norm-of-flattened-tensor) is split into a two-stage
-    chunked reduction (stage 1: partial sums-of-squares per (row, chunk); stage 2:
-    combine per row) so long rows are spread across all SMs; short-row workloads
-    keep the single-stage kernels untouched.
-
-Fallbacks (no error, torch is used instead):
-  * CPU tensors, non-contiguous tensors, complex dtypes, tuple ``dim``, other ``ord`` values.
-
-Layout note:
-  A reduction over ``dim`` of a contiguous tensor is a view as (outer, dim, inner) with
-  ``outer = numel(shape[:dim])`` and ``inner = numel(shape[dim+1:])``.
-    * ``inner == 1``  -> contiguous row reduction  (``_vec_norm_row_kernel``, e.g. last-dim norms)
-    * ``inner > 1``   -> strided column reduction  (``_vec_norm_col_kernel``, e.g. dim=0 norms)
-"""
+"""Fused dim-aware vector_norm (ord 2/'fro'/inf). Row (inner==1) vs col (inner>1) kernels; split-row two-stage reduction when few long rows under-subscribe SMs. Fallback: torch for CPU / non-contig / tuple dim / other ord."""
 
 from __future__ import annotations
 
@@ -50,7 +20,6 @@ _TL_DTYPE = {
 }
 
 
-# kernels
 
 @triton.jit
 def _vec_norm_row_kernel(
@@ -115,10 +84,7 @@ def _vec_norm_row_grouped_kernel(
     BLOCK: tl.constexpr,
     IS_INF: tl.constexpr,
 ):
-    """Grouped persistent row reduction (inner == 1) over tensors of *different*
-    shapes. One fixed grid of NUM_SM CTAs; each CTA walks the group list on device
-    (tutorial grouped-GEMM pattern). Per-group meta row (int32, 2 values):
-    rows, dim_size. One tile per row; BLOCK is sized from the max dim_size."""
+    """Grouped persistent row norm; int32 meta: rows, dim_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -303,10 +269,7 @@ def _vec_norm_col_grouped_kernel(
     BLOCK_I: tl.constexpr,
     IS_INF: tl.constexpr,
 ):
-    """Grouped persistent column reduction (inner > 1) over tensors of *different*
-    shapes. Per-group meta row (int32, 3 values): rows, dim_size, inner_size.
-    Tiles per group: rows * cdiv(inner_size, BLOCK_I); contiguous inputs assumed.
-    BLOCK_I is sized from the max inner_size across groups."""
+    """Grouped persistent col norm; int32 meta: rows, dim_size, inner_size."""
     tile_idx = tl.program_id(0)
     last_end = 0
     for g in range(G):
@@ -344,7 +307,6 @@ def _vec_norm_col_grouped_kernel(
         last_end += num_tiles
 
 
-# helpers
 
 def _normalize_ord(ord_):
     """Return (is_supported, is_inf)."""
@@ -544,7 +506,6 @@ def _grouped_norm(
             for i, r in zip(members, resolved)}
 
 
-# public API
 
 def triton_vector_norm(
     x: torch.Tensor,
@@ -552,12 +513,7 @@ def triton_vector_norm(
     keepdim: bool = False,
     ord=2,
 ) -> torch.Tensor:
-    """
-    ``torch.linalg.vector_norm`` with a fused Triton reduction (dim-aware, foreach-friendly).
-
-    Falls back to ``torch.linalg.vector_norm`` for CPU / non-contiguous / complex inputs,
-    tuple dims, or unsupported ``ord`` values.
-    """
+    """torch.linalg.vector_norm with fused Triton reduction; torch fallback for CPU / non-contig / tuple dim / other ord."""
     ok_ord, is_inf = _normalize_ord(ord)
     if not ok_ord or isinstance(dim, tuple) or not _triton_ok(x):
         return torch.linalg.vector_norm(x, ord=ord, dim=dim, keepdim=keepdim)
@@ -578,15 +534,7 @@ def triton_foreach_norm(
     keepdim: bool = False,
     ord=2,
 ) -> list[torch.Tensor]:
-    """
-    ``torch._foreach_norm``-style list API with ``dim`` / ``keepdim`` support.
-
-    All valid tensors fuse into grouped persistent launches -- one per (dtype, device)
-    bucket, split into at most two launches (row class + col class) -- regardless of
-    whether their shapes match (heterogeneous-shape support; see ``fh_grouped``).
-    Single-element lists (and single-member buckets) route to ``triton_vector_norm``;
-    tensors Triton cannot handle fall back to ``torch.linalg.vector_norm``.
-    """
+    """List vector_norm: grouped persistent launches per (dtype, device) bucket, row/col classes; torch fallback per tensor."""
     if not tensors:
         return []
     if len(tensors) == 1:
