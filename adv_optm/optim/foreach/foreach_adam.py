@@ -16,11 +16,7 @@ A = 4 / math.pi
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """
-    Foreach/multi-tensor optimization step.
-    Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support.
-    """
+    """Foreach step for AdamW_adv (torch._foreach_* + Triton)."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -86,13 +82,11 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     cwd = group.get('centered_wd', 0.0)
     mutate_grads = group.get('mutate_grads', False)
 
-    # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
     normed_mt = group.get('normed_momentum', False)
 
-    # Group tensors by (device, dtype) for foreach ops
     grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps)
 
     for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
@@ -114,7 +108,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             sbc2s = None
             step_sizes = [lr] * len(g_params)
 
-        # Second moment update
         torch._foreach_mul_(g_exp_avg_sqs, beta2)
         torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
 
@@ -193,7 +186,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                     target_scale=spectral_targets,
                 )
         else:
-            # Compute denom: sqrt(exp_avg_sq) / sbc2 [+ eps]
             denom = torch._foreach_sqrt(g_exp_avg_sqs)
             if sbc2s is not None:
                 torch._foreach_div_(denom, sbc2s)
@@ -207,11 +199,9 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                 else:
                     torch._foreach_div_(g_grads, denom)
 
-            # First moment update (on normalized grads when normed_momentum)
             if use_mt:
                 torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
 
-            # Compute updates (unscaled)
             if use_mt:
                 if mutate_grads and not nesterov:
                     updates = g_grads
@@ -232,7 +222,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                 else:
                     torch._foreach_div_(updates, denom)
 
-            # Spectral normalization via foreach_scale_update
             if spectral:
                 u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, g_params, step_sizes)
                 updates = foreach_scale_update(
@@ -245,7 +234,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                     step_sizes = [s * A for s in step_sizes]
                 torch._foreach_mul_(updates, step_sizes)
 
-        # Compute fisher_wd scalers if needed.
         # denom already carries the adaptive eps (non-atan2 branch), and the
         # reference passes eps=None to _get_fisher_wd_scaler here, so pass
         # None to avoid double-adding eps.
@@ -253,7 +241,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         if fisher_wd:
             wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, use_atan2, None)
 
-        # Apply update and weight decay via foreach helper.
         # NOTE: weight decay uses the plain lr (not the bias-corrected
         # step_size), mirroring AdamW_adv which passes group['lr'] to
         # apply_parameter_update.

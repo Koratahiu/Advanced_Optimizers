@@ -14,6 +14,7 @@ from ..util.centered_decay import _init_anchor
 from ..util.state_util import init_state_tensor, get_state, set_state, upcast_grad_for_precision
 
 from .foreach import foreach_adam
+from .foreach._common import check_foreach
 
 A = 4 / math.pi
 
@@ -94,14 +95,8 @@ class AdamW_adv(torch.optim.Optimizer):
         state_precision (str): Precision method for Adopt states. Options: 'auto'
             (parameter precision), 'fp32', 'factored' (SMMF low-rank FP32), 'bf16_sr' (with
             stochastic rounding), 'fp16' , 'int8_sr'. (default: 'auto')
-        foreach (bool | None): If True, uses foreach/multi-tensor operations for
-            improved throughput on small matrices. Only supports a subset of features.
-            (default: False)
-        mutate_grads (bool): Foreach-only opt-in (no effect when foreach=False).
-            When True, the foreach step mutates p.grad in place, reusing the
-            grad buffers as update scratch instead of allocating full-size
-            temporary update tensors -- lowers peak memory. Do not read p.grad
-            after optimizer.step() when enabled. (default: True)
+        foreach (bool): Foreach/multi-tensor step (subset of features only). (default: False)
+        mutate_grads (bool): Foreach-only; when True p.grad is mutated in place as update scratch (don't read p.grad after step()). (default: True)
     """
 
     def __init__(
@@ -174,29 +169,10 @@ class AdamW_adv(torch.optim.Optimizer):
         if nnmf_factor:
             state_precision = "factored"
 
-        # Foreach mode only supports a subset of features (designed for small matrices)
-        if foreach:
-            _foreach_unsupported = []
-            if state_precision not in ("auto", "fp32"):
-                _foreach_unsupported.append(f"state_precision='{state_precision}'")
-            if factored_2nd:
-                _foreach_unsupported.append("factored_2nd")
-            if nnmf_factor or state_precision == "factored":
-                _foreach_unsupported.append("nnmf_factor / factored state")
-            if vector_reshape:
-                _foreach_unsupported.append("vector_reshape")
-            if kourkoutas_beta:
-                _foreach_unsupported.append("kourkoutas_beta")
-            if centered_wd != 0.0 and centered_wd_mode not in ('full', 'float8'):
-                _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
-            if compiled_optimizer:
-                _foreach_unsupported.append("compiled_optimizer")
-            if _foreach_unsupported:
-                raise ValueError(
-                    f"foreach=True does not support the following features: {', '.join(_foreach_unsupported)}. "
-                    "Foreach is intended for small-matrix training and does not implement "
-                    "memory-saving or advanced features."
-                )
+        check_foreach(foreach, state_precision=state_precision, nnmf_factor=nnmf_factor,
+                      vector_reshape=vector_reshape, centered_wd=centered_wd,
+                      centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer,
+                      extra=[(factored_2nd, "factored_2nd"), (kourkoutas_beta, "kourkoutas_beta")])
 
         defaults = {
             "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay,

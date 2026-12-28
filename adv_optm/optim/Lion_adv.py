@@ -3,6 +3,7 @@ import torch
 from typing import Tuple, Optional
 
 from .foreach import foreach_lion
+from .foreach._common import check_foreach
 from ..util import param_update
 from ..util.OrthoGrad import _orthogonalize_gradient
 from ..util.factorization_util import _get_effective_shape, _reconstruct_state, _factorize_state, _pack_bools, _unpack_bools
@@ -63,10 +64,7 @@ class Lion_adv(torch.optim.Optimizer):
         spectral_normalization (bool): Enable explicit spectral normalization using power iteration. (default: False)
         compiled_optimizer (bool): Compiles the core step function using torch.compile
             for faster execution. (default: False)
-        foreach (bool): If True, uses foreach/multi-tensor operations (torch._foreach_*
-            + fused Triton kernels) for the step. Only a subset of features is
-            supported (state_precision 'auto'/'fp32', centered_wd mode 'full'/'float8').
-            (default: False)
+        foreach (bool): Foreach/multi-tensor step (subset of features only). (default: False)
     """
 
     def __init__(
@@ -118,25 +116,9 @@ class Lion_adv(torch.optim.Optimizer):
         if nnmf_factor:
             state_precision = "factored"
 
-        # Foreach mode only supports a subset of features (designed for small matrices)
-        if foreach:
-            _foreach_unsupported = []
-            if state_precision not in ("auto", "fp32"):
-                _foreach_unsupported.append(f"state_precision='{state_precision}'")
-            if nnmf_factor or state_precision == "factored":
-                _foreach_unsupported.append("nnmf_factor / factored state")
-            if vector_reshape:
-                _foreach_unsupported.append("vector_reshape")
-            if centered_wd != 0.0 and centered_wd_mode not in ('full', 'float8'):
-                _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
-            if compiled_optimizer:
-                _foreach_unsupported.append("compiled_optimizer")
-            if _foreach_unsupported:
-                raise ValueError(
-                    f"foreach=True does not support the following features: {', '.join(_foreach_unsupported)}. "
-                    "Foreach is intended for small-matrix training and does not implement "
-                    "memory-saving or advanced features."
-                )
+        check_foreach(foreach, state_precision=state_precision, nnmf_factor=nnmf_factor,
+                      vector_reshape=vector_reshape, centered_wd=centered_wd,
+                      centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer)
 
         defaults = dict(
             lr=lr,
@@ -203,10 +185,10 @@ class Lion_adv(torch.optim.Optimizer):
         """Initializes optimizer state for all parameters across all parameter groups."""
         for group in self.param_groups:
             for i, p in enumerate(group['params']):
-                self.__init_state(p, group)
+                self._init_state(p, group)
 
     @torch.no_grad()
-    def __init_state(self, p, group):
+    def _init_state(self, p, group):
         state = self.state[p]
         # State Initialization
         if 'step' not in state:
@@ -247,7 +229,7 @@ class Lion_adv(torch.optim.Optimizer):
 
         grad = p.grad
         state = self.state[p]
-        self.__init_state(p, group)
+        self._init_state(p, group)
 
         state['step'] += 1
         lr = group["lr"]

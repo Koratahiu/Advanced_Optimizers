@@ -24,11 +24,7 @@ A = 4 / math.pi
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """
-    Foreach/multi-tensor optimization step for SinkSGD.
-    Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support.
-    """
+    """Foreach step for SinkSGD_adv (torch._foreach_* + Triton)."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -44,7 +40,7 @@ def foreach_step(self, group: dict) -> None:
 
     for p in params:
         state = self.state[p]
-        self._SinkSGD_adv__init_state(p, group)
+        self._init_state(p, group)
         momentum_buffers.append(state.get('momentum_buffer', None))
 
         # Collect anchor for centered_wd (full/float8 modes under foreach). Keep the
@@ -102,11 +98,9 @@ def _foreach_step(
     geometric_wd = group.get('geometric_wd', False)
     cwd = group.get('centered_wd', 0.0)
 
-    # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    # Group tensors by (device, dtype) for foreach ops
     grouped = group_by_device_dtype(params, grads, momentum_buffers, sr_noise)
 
     for (g_params, g_grads, g_momentum_buffers, g_sr_noise) in grouped.values():
@@ -129,7 +123,6 @@ def _foreach_step(
                 mat_mbufs.append(mbuf)
                 mat_sr.append(sn)
 
-        # Matrix path
         if mat_params:
             mat_updates, mat_wd_scalers = _foreach_step_matrix(
                 self, mat_params, mat_grads, mat_mbufs, group,
@@ -146,7 +139,6 @@ def _foreach_step(
                 random_int_tensors=mat_sr,
             )
 
-        # Vector path
         if vec_params:
             group_anchors = anchor_groups.get(
                 (vec_params[0].device, vec_params[0].dtype, True), None) if cwd != 0.0 else None
@@ -184,9 +176,7 @@ def _foreach_step_matrix(
     """Foreach optimization step for 2D+ matrix parameters."""
     oft_sym = group.get('oft_mode', False)
 
-    # Apply Sinkhorn to gradient if normed_momentum
     if normed_mt:
-        # Sinkhorn iterative normalization
         if not oft_sym:
             grads = foreach_apply_sr_sinkhorn(grads, iters=sinkhorn_iterations, params=params, ortho_project=orthogonal_sinkhorn)
         else:
@@ -258,7 +248,6 @@ def _foreach_step_matrix(
         torch._foreach_mul_(update_2d, vt_col_pre)
         torch._foreach_atan_(update_2d)
 
-    # Apply Sinkhorn to update if not normed_momentum
     spectral_sinkhorn_applied = False
     if not normed_mt:
         # Sinkhorn iterative normalization

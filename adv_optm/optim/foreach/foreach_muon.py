@@ -29,14 +29,7 @@ A = 4 / math.pi
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """
-    Foreach/multi-tensor step for a Muon_adv/AdaMuon_adv parameter group.
-
-    Muon and aux-AdamW params are split (``state['is_muon']``) and processed as
-    two batches: the aux-Adam subset defers to the per-param reference helper
-    (its math is not worth fusing and parity matters more), the muon subset runs
-    the fully fused foreach pipeline.
-    """
+    """Foreach step for Muon/AdaMuon: ``is_muon`` params run the fused pipeline; aux-AdamW defers to the per-param reference helper."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -136,12 +129,10 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
     # state_precision 'fp32' upcast
     grads = _foreach_upcast_grads_for_precision(grads, group)
 
-    # MARS-M (per param; mutates grads + last_grad in place, like approx_mars)
     if group.get('approx_mars', False):
         for i in range(len(params)):
             grads[i] = approx_mars(grads[i], states[i]['last_grad'], group['mars_gamma'], beta1)
 
-    # OrthoGrad
     grads = _foreach_orthogonalize_gradient(params, grads, group.get('orthogonal_gradient', 'disabled'))
 
     # Momentum + nesterov, bucketed by (device, dtype) for homogeneous foreach ops
@@ -202,7 +193,6 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
     if is_adamuon and not group.get('normuon_variant', False):
         _foreach_adamuon_second_moment(self, group, states, params, ns_outs, beta2)
 
-    # Spectral normalization / RMS rescaling
     if is_adamuon:
         step_scale = lr * A if group['use_atan2'] and not group.get('normuon_variant', False) else lr
     else:
@@ -218,7 +208,6 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
 
     ns_outs = [u.reshape(p.shape) for u, p in zip(ns_outs, params)]
 
-    # Decoupled/cautious/centered wd + update (bf16 SR with the pre-drawn noise)
     foreach_apply_parameter_update(self, params, group, ns_outs, lr,
                                    random_int_tensors=noise_list,
                                    anchors=anchors if group.get('centered_wd', 0.0) != 0.0 else None)

@@ -69,11 +69,7 @@ def _foreach_lion_k_update(
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """
-    Foreach/multi-tensor optimization step for Lion_adv.
-    Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support.
-    """
+    """Foreach step for Lion_adv (torch._foreach_* + Triton)."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -90,7 +86,7 @@ def foreach_step(self, group: dict) -> None:
 
     for p in params:
         state = self.state[p]
-        self._Lion_adv__init_state(p, group)
+        self._init_state(p, group)
         # foreach supports the standard state path only (factored/SMMF state
         # is rejected in the ctor), so exp_avg is always a plain buffer.
         momentum_buffers.append(state['exp_avg'])
@@ -161,11 +157,9 @@ def _foreach_step(
     sso = group.get('stochastic_sign', False)
     cwd = group.get('centered_wd', 0.0)
 
-    # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    # Group tensors by (device, dtype) for foreach ops
     grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_noise, sso_upd)
 
     for (g_params, g_grads, g_mbufs, g_sr, g_nupd) in grouped.values():
@@ -190,7 +184,6 @@ def _foreach_step(
                 mat_sr.append(sn)
                 mat_nupd.append(nu)
 
-        # Matrix path
         if mat_params:
             group_anchors = anchor_groups.get(
                 (mat_params[0].device, mat_params[0].dtype, False), None) if cwd != 0.0 else None
@@ -204,7 +197,6 @@ def _foreach_step(
                 random_int_tensors=mat_sr,
             )
 
-        # Vector path
         if vec_params:
             group_anchors = anchor_groups.get(
                 (vec_params[0].device, vec_params[0].dtype, True), None) if cwd != 0.0 else None

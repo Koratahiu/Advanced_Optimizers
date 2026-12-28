@@ -20,11 +20,7 @@ A = 4 / math.pi
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """
-    Foreach/multi-tensor optimization step for SignSGD_adv.
-    Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support.
-    """
+    """Foreach step for SignSGD_adv (torch._foreach_* + Triton)."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -40,7 +36,7 @@ def foreach_step(self, group: dict) -> None:
 
     for p in params:
         state = self.state[p]
-        self._SignSGD_adv__init_state(p, group)
+        self._init_state(p, group)
         momentum = group['momentum']
         if momentum > 0:
             momentum_buffers.append(state['exp_avg'])
@@ -126,11 +122,9 @@ def _foreach_step(
     geometric_wd = group.get('geometric_wd', False)
     cwd = group.get('centered_wd', 0.0)
 
-    # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    # Group tensors by (device, dtype) for foreach ops
     grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_noise, sso_upd, sso_wd, sso_cwd)
 
     for (g_params, g_grads, g_momentum_buffers, g_sr_noise, g_nupd, g_nwd, g_ncwd) in grouped.values():
@@ -156,7 +150,6 @@ def _foreach_step(
                 mat_nwd.append(nw)
                 mat_ncwd.append(nc)
 
-        # Matrix path
         if mat_params:
             group_anchors = anchor_groups.get(
                 (mat_params[0].device, mat_params[0].dtype, False), None) if cwd != 0.0 else None
@@ -174,7 +167,6 @@ def _foreach_step(
                 random_int_tensors=mat_sr,
             )
 
-        # Vector path
         if vec_params:
             group_anchors = anchor_groups.get(
                 (vec_params[0].device, vec_params[0].dtype, True), None) if cwd != 0.0 else None
@@ -249,7 +241,6 @@ def _foreach_step_sign(
         torch._foreach_clamp_min_(denom, 1e-30)
         torch._foreach_sqrt_(denom)
 
-    # Compute update (momentum or plain gradient)
     mutate_grads = group.get('mutate_grads', False)
     if momentum > 0:
         # normed_grads uses the previous buffer (matches the non-foreach path)

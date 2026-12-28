@@ -17,11 +17,7 @@ A = 4 / math.pi
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """
-    Foreach/multi-tensor optimization step for ADOPT.
-    Uses torch._foreach_* ops where available; falls back to iterative
-    list-comprehension style for ops without foreach support.
-    """
+    """Foreach step for Adopt_adv (torch._foreach_* + Triton)."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -109,11 +105,9 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     clip_lambda = self.clip_lambda
     mutate_grads = group.get('mutate_grads', False)
 
-    # Orthogonalize gradients if needed
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    # Group tensors by (device, dtype) for foreach ops
     grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps)
 
     for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
@@ -203,7 +197,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             # mutate_grads) -- reuse it instead of cloning
             updates = g_norm
 
-        # Spectral normalization via foreach_scale_update
         if group.get('spectral_normalization', False):
             u_states, v_states, spectral_targets = _foreach_collect_spectral_vars(self, g_params, lr)
             updates = foreach_scale_update(
@@ -217,7 +210,6 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             else:
                 torch._foreach_mul_(updates, lr)
 
-        # Apply update and weight decay via foreach helper
         group_anchors = anchor_groups.get((g_params[0].device, g_params[0].dtype), None) if cwd != 0.0 else None
         foreach_apply_parameter_update(
             self, g_params, group, updates, lr,

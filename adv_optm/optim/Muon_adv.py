@@ -10,6 +10,7 @@ from ..util import Muon_AuxAdam
 from ..util.centered_decay import _init_anchor
 from ..util.state_util import init_state_tensor, get_state, set_state, upcast_grad_for_precision
 from .foreach import foreach_muon
+from .foreach._common import check_foreach
 
 class Muon_adv(torch.optim.Optimizer):
     """
@@ -87,15 +88,8 @@ class Muon_adv(torch.optim.Optimizer):
         spectral_normalization (bool): Enable explicit spectral normalization using power iteration. (default: False)
         compiled_optimizer (bool): Compiles the core step function using torch.compile
             for faster execution. (default: False)
-        foreach (bool): If True, uses foreach/multi-tensor operations (torch._foreach_*
-            and fused Triton kernels) for improved throughput on small matrices.
-            Only supports a subset of features. (default: False)
-        mutate_grads (bool): Foreach-only opt-in (no effect when foreach=False).
-            When True, the foreach muon step mutates p.grad in place, reusing
-            the grad buffers as update scratch instead of allocating a
-            full-size temporary -- lowers peak memory. Do not read p.grad after
-            optimizer.step() when enabled. The auxiliary AdamW group step
-            (per-parameter reference helper) ignores this flag. (default: True)
+        foreach (bool): Foreach/multi-tensor step (subset of features only). (default: False)
+        mutate_grads (bool): Foreach-only; when True p.grad is mutated in place as update scratch (don't read p.grad after step()). (default: True)
         --- Auxiliary AdamW_adv Parameters (used for 'adam' groups) ---
         adam_betas (tuple[float, float]): Betas for the AdamW optimizer part.
         adam_eps (float): Epsilon for the AdamW optimizer part.
@@ -168,6 +162,7 @@ class Muon_adv(torch.optim.Optimizer):
         compiled_optimizer: bool = False,
         # Foreach/multi-tensor step (torch._foreach_* + fused Triton kernels)
         foreach: bool = False,
+        # aux-AdamW groups ignore this (per-param reference helper)
         mutate_grads: bool = True,
         # --- AdamW_adv specific parameters ---
         adam_betas: tuple[float, float] = (0.9, 0.99),
@@ -216,34 +211,11 @@ class Muon_adv(torch.optim.Optimizer):
         if adam_state_precision not in valid_precisions:
             raise ValueError(f"adam_state_precision must be one of {valid_precisions}. Got {adam_state_precision}")
 
-        # Foreach mode only supports a subset of features (designed for small matrices)
-        if foreach:
-            _foreach_unsupported = []
-            if state_precision not in ("auto", "fp32"):
-                _foreach_unsupported.append(f"state_precision='{state_precision}'")
-            if nnmf_factor or state_precision == "factored":
-                _foreach_unsupported.append("nnmf_factor / factored state")
-            if vector_reshape:
-                _foreach_unsupported.append("vector_reshape")
-            if low_rank_ortho:
-                _foreach_unsupported.append("low_rank_ortho")
-            if adam_kourkoutas_beta:
-                _foreach_unsupported.append("adam_kourkoutas_beta")
-            if adam_state_precision not in ("auto", "fp32"):
-                # Quantized/SR adam state draws noise inside the per-param helper,
-                # interleaved with param SR draws in group order; the foreach
-                # path pre-draws SR noise batched and cannot mirror that order.
-                _foreach_unsupported.append(f"adam_state_precision='{adam_state_precision}'")
-            if centered_wd != 0.0 and centered_wd_mode not in ('full', 'float8'):
-                _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
-            if compiled_optimizer:
-                _foreach_unsupported.append("compiled_optimizer")
-            if _foreach_unsupported:
-                raise ValueError(
-                    f"foreach=True does not support the following features: {', '.join(_foreach_unsupported)}. "
-                    "Foreach is intended for small-matrix training and does not implement "
-                    "memory-saving or advanced features."
-                )
+        check_foreach(foreach, state_precision=state_precision, nnmf_factor=nnmf_factor,
+                      vector_reshape=vector_reshape, centered_wd=centered_wd,
+                      centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer,
+                      extra=[(low_rank_ortho, "low_rank_ortho"), (adam_kourkoutas_beta, "adam_kourkoutas_beta")],
+                      adam_state_precision=adam_state_precision)
 
         defaults = {
             "lr": lr, "beta1": beta1, "weight_decay": weight_decay, "cautious_wd": cautious_wd,
@@ -337,10 +309,10 @@ class Muon_adv(torch.optim.Optimizer):
         """Initializes optimizer state for all parameters across all parameter groups."""
         for group in self.param_groups:
             for i, p in enumerate(group['params']):
-                self.__init_state(p, group)
+                self._init_state(p, group)
 
     @torch.no_grad()
-    def __init_state(self, p, group):
+    def _init_state(self, p, group):
         state = self.state[p]
 
         if 'is_muon' in state:
@@ -414,7 +386,7 @@ class Muon_adv(torch.optim.Optimizer):
 
         state = self.state[p]
 
-        self.__init_state(p, group)
+        self._init_state(p, group)
 
         is_compiled = group.get('compiled_optimizer', False)
 
@@ -621,11 +593,6 @@ class Muon_adv(torch.optim.Optimizer):
             update = update.reshape(original_shape)
 
         param_update.apply_parameter_update(self, p, group, update, lr, random_int_tensor=random_int_tensor)
-
-    @torch.no_grad()
-    def _init_state(self, p, group):
-        """Alias for __init_state to support foreach path."""
-        return self._Muon_adv__init_state(p, group)
 
     def step(self, closure=None):
         """Performs a single optimization step."""

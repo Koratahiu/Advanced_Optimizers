@@ -12,6 +12,7 @@ from ..util.sinkhorn import apply_sr_sinkhorn, get_sinkhorn_wd_scaler, apply_oft
 from ..util.signed_util import get_signsgd_wd_target
 
 from .foreach import foreach_sinksgd
+from .foreach._common import check_foreach
 
 class SinkSGD_adv(torch.optim.Optimizer):
     """
@@ -56,11 +57,7 @@ class SinkSGD_adv(torch.optim.Optimizer):
             'int8_sr'. (default: 'auto')
         compiled_optimizer (bool): Compiles the core step function using torch.compile
             for faster execution. (default: False)
-        mutate_grads (bool): Foreach-only opt-in (no effect when foreach=False).
-            When True, the foreach step mutates p.grad in place, reusing the
-            grad buffers as update scratch instead of allocating full-size
-            temporary update tensors -- lowers peak memory. Do not read p.grad
-            after optimizer.step() when enabled. (default: True)
+        mutate_grads (bool): Foreach-only; when True p.grad is mutated in place as update scratch (don't read p.grad after step()). (default: True)
     """
 
     def __init__(
@@ -114,25 +111,9 @@ class SinkSGD_adv(torch.optim.Optimizer):
         if snr_cond and not normed_momentum and not momentum > 0:
             raise NotImplementedError(f"snr_cond is intended to be used with normed_momentum.")
 
-        # Foreach mode only supports a subset of features (designed for small matrices)
-        if foreach:
-            _foreach_unsupported = []
-            if state_precision not in ("auto", "fp32"):
-                _foreach_unsupported.append(f"state_precision='{state_precision}'")
-            if nnmf_factor or state_precision == "factored":
-                _foreach_unsupported.append("nnmf_factor / factored state")
-            if vector_reshape:
-                _foreach_unsupported.append("vector_reshape")
-            if centered_wd != 0.0 and centered_wd_mode not in ('full', 'float8'):
-                _foreach_unsupported.append(f"centered_wd (mode='{centered_wd_mode}')")
-            if compiled_optimizer:
-                _foreach_unsupported.append("compiled_optimizer")
-            if _foreach_unsupported:
-                raise ValueError(
-                    f"foreach=True does not support the following features: {', '.join(_foreach_unsupported)}. "
-                    "Foreach is intended for small-matrix training and does not implement "
-                    "memory-saving or advanced features."
-                )
+        check_foreach(foreach, state_precision=state_precision, nnmf_factor=nnmf_factor,
+                      vector_reshape=vector_reshape, centered_wd=centered_wd,
+                      centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer)
 
         state_precision = state_precision.lower()
         valid_precisions = {"auto", "fp32", "factored", "bf16_sr", "fp16", "int8_sr"}
@@ -201,10 +182,10 @@ class SinkSGD_adv(torch.optim.Optimizer):
         """Initializes optimizer state for all parameters across all parameter groups."""
         for group in self.param_groups:
             for i, p in enumerate(group['params']):
-                self.__init_state(p, group)
+                self._init_state(p, group)
 
     @torch.no_grad()
-    def __init_state(self, p, group):
+    def _init_state(self, p, group):
         state = self.state[p]
         # State Initialization
         if 'step' not in state:
@@ -248,7 +229,7 @@ class SinkSGD_adv(torch.optim.Optimizer):
 
         grad = p.grad
         state = self.state[p]
-        self.__init_state(p, group)
+        self._init_state(p, group)
 
         step_size = group['lr']
 
