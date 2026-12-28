@@ -4,6 +4,16 @@ import math
 
 from . import param_update
 
+try:
+    from .symmetric_matmul import xxt, ba_plus_caa
+    _HAS_SYMMETRIC_KERNELS = True
+except ImportError:
+    _HAS_SYMMETRIC_KERNELS = False
+
+
+def _use_symmetric_kernels(X: torch.Tensor) -> bool:
+    return _HAS_SYMMETRIC_KERNELS and X.is_cuda and X.dtype == torch.bfloat16
+
 @torch.no_grad()
 def _newton_schulz_iteration(
     G: torch.Tensor,
@@ -50,14 +60,17 @@ def _newton_schulz_iteration(
 
     # Select matrix multiplication function based on dimension (Batched vs Standard)
     mm_fn = torch.baddbmm if X.ndim > 2 else torch.addmm
+    # Triton kernels that compute only one half of the symmetric products X @ X.mT and A @ A
+    symmetric = _use_symmetric_kernels(X)
 
     # Pre-allocate for performance
     X = X.contiguous()
-    A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
+    if not symmetric:
+        A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
     # Allocating B and C for standard NS to avoid loop allocations
     # We also reuse C for CNS updates to be efficient
     C = torch.empty_like(X)
-    if not cns:
+    if not cns and not symmetric:
         B = torch.empty_like(A)
 
     if cns:
@@ -95,7 +108,10 @@ def _newton_schulz_iteration(
 
             # Apply the 3rd-order Newton-Schulz update
             # A = X @ X.mT
-            mm_fn(A, X, X.mT, beta=0.0, alpha=1.0, out=A)
+            if symmetric:
+                A = xxt(X)
+            else:
+                mm_fn(A, X, X.mT, beta=0.0, alpha=1.0, out=A)
             # X = c1 * X + c3 * (A @ X)
             mm_fn(X, A, X, beta=c1, alpha=c3, out=C)
             X, C = C, X
@@ -106,10 +122,14 @@ def _newton_schulz_iteration(
     else:
         # Standard Quintic Newton-Schulz
         for _ in range(steps):
-            # A = X @ X.mT
-            mm_fn(A, X, X.mT, beta=0.0, alpha=1.0, out=A)
-            # B = b * A + c * (A @ A)
-            mm_fn(A, A, A, beta=b, alpha=c, out=B)
+            if symmetric:
+                A = xxt(X)
+                B = ba_plus_caa(A, c, b)
+            else:
+                # A = X @ X.mT
+                mm_fn(A, X, X.mT, beta=0.0, alpha=1.0, out=A)
+                # B = b * A + c * (A @ A)
+                mm_fn(A, A, A, beta=b, alpha=c, out=B)
             # X = a * X + B @ X
             mm_fn(X, B, X, beta=a, alpha=1.0, out=C)
             X, C = C, X  # swap refs to avoid copy
@@ -147,6 +167,9 @@ def _compiled_newton_schulz_iteration(
     # Normalize spectral norm to at most 1
     X.div_(X.norm(dim=(-2, -1), keepdim=True).clamp_min_(eps))
 
+    # Triton kernels that compute only one half of the symmetric products X @ X.mT and A @ A
+    symmetric = _use_symmetric_kernels(X)
+
     if cns:
         # Chebyshev-accelerated Newton-Schulz (CANS)
         lower_bound = cns_a_bound
@@ -168,7 +191,7 @@ def _compiled_newton_schulz_iteration(
             c3 = -alpha / 3.0
 
             # Apply the 3rd-order Newton-Schulz update
-            A = X @ X.mT
+            A = xxt(X) if symmetric else X @ X.mT
             X = c1 * X + c3 * (A @ X)
 
             # Update the singular value bounds for the next iteration based on the error
@@ -179,8 +202,12 @@ def _compiled_newton_schulz_iteration(
         # Standard Quintic Newton-Schulz
         # Update: X = a*X + b*(A@X) + c*(A@A@X)
         for _ in range(steps):
-            A = X @ X.mT
-            B = b * A + c * (A @ A)
+            if symmetric:
+                A = xxt(X)
+                B = ba_plus_caa(A, c, b)
+            else:
+                A = X @ X.mT
+                B = b * A + c * (A @ A)
             X = a * X + B @ X
 
     # Transpose back if necessary
