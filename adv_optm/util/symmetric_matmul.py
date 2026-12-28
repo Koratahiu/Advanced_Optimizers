@@ -11,12 +11,13 @@ halves the work of these two matmuls. Accumulation is in fp32, as in torch.matmu
 Kernels adapted from modded-nanogpt (MIT License, Copyright (c) 2024 Keller Jordan),
 https://github.com/KellerJordan/modded-nanogpt, track_1_short/perf/kernels/polar_express.py,
 kernels by @byronxu99. Changed here: tile sizes chosen by triton.autotune instead of fixed
-H100 values, and registered as torch.library.triton_op so that torch.compile can trace them.
+H100 values, and registered as opaque torch.library.custom_op instead of triton_op: torch.compile
+otherwise absorbs the traced @triton.autotune kernels and freezes the config it benchmarked
+(pytorch#164124). Kept opaque, the ops run eagerly, so Triton's autotuner selects per key.
 """
 import torch
 import triton
 import triton.language as tl
-from torch.library import triton_op, wrap_triton
 
 
 def _configs():
@@ -151,14 +152,14 @@ def _grid(batch_size, M):
     return lambda meta: (batch_size * triton.cdiv(M, meta['BLOCK_SIZE_M']) * triton.cdiv(M, meta['BLOCK_SIZE_N']),)
 
 
-@triton_op("adv_optm::xxt", mutates_args={})
+@torch.library.custom_op("adv_optm::xxt", mutates_args=())
 def xxt(X: torch.Tensor) -> torch.Tensor:
     """X @ X.mT for a 2D or 3D (batched) X."""
     X = X.contiguous()
     M, K = X.shape[-2:]
     batch_size = X.size(0) if X.ndim == 3 else 1
     out = torch.empty((*X.shape[:-2], M, M), device=X.device, dtype=X.dtype)
-    wrap_triton(_xxt_kernel)[_grid(batch_size, M)](
+    _xxt_kernel[_grid(batch_size, M)](
         X, out, M, K,
         X.stride(0) if X.ndim == 3 else 0, X.stride(-2), X.stride(-1),
         out.stride(0) if out.ndim == 3 else 0, out.stride(-2), out.stride(-1),
@@ -166,17 +167,27 @@ def xxt(X: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@triton_op("adv_optm::ba_plus_caa", mutates_args={})
+@torch.library.custom_op("adv_optm::ba_plus_caa", mutates_args=())
 def ba_plus_caa(A: torch.Tensor, alpha: float, beta: float) -> torch.Tensor:
     """beta * A + alpha * (A @ A) for a symmetric 2D or 3D (batched) A."""
     A = A.contiguous()
     M = A.size(-1)
     batch_size = A.size(0) if A.ndim == 3 else 1
     out = torch.empty_like(A)
-    wrap_triton(_ba_plus_caa_kernel)[_grid(batch_size, M)](
+    _ba_plus_caa_kernel[_grid(batch_size, M)](
         A, out, M,
         A.stride(0) if A.ndim == 3 else 0, A.stride(-2), A.stride(-1),
         out.stride(0) if out.ndim == 3 else 0, out.stride(-2), out.stride(-1),
         alpha, beta,
     )
     return out
+
+
+@xxt.register_fake
+def _(X: torch.Tensor) -> torch.Tensor:
+    return X.new_empty((*X.shape[:-2], X.size(-2), X.size(-2)))
+
+
+@ba_plus_caa.register_fake
+def _(A: torch.Tensor, alpha: float, beta: float) -> torch.Tensor:
+    return torch.empty_like(A, memory_format=torch.contiguous_format)
