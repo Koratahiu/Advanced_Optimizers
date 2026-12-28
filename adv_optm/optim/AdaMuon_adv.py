@@ -195,7 +195,7 @@ class AdaMuon_adv(torch.optim.Optimizer):
         compiled_optimizer: bool = False,
         # Foreach/multi-tensor step (torch._foreach_* + fused Triton kernels)
         foreach: bool = False,
-        # aux-AdamW groups ignore this (per-param reference helper)
+        # applies to both muon and aux-AdamW foreach paths
         mutate_grads: bool = True,
         # --- AdamW_adv specific parameters ---
         adam_betas: tuple[float, float] = (0.9, 0.99),
@@ -244,7 +244,9 @@ class AdaMuon_adv(torch.optim.Optimizer):
                       vector_reshape=vector_reshape, centered_wd=centered_wd,
                       centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer,
                       extra=[(factored_2nd, "factored_2nd"), (low_rank_ortho, "low_rank_ortho"),
-                             (adam_kourkoutas_beta, "adam_kourkoutas_beta")],
+                             (adam_kourkoutas_beta, "adam_kourkoutas_beta"),
+                             (adam_nnmf_factor, "adam_nnmf_factor"),
+                             (adam_factored_2nd, "adam_factored_2nd")],
                       adam_state_precision=adam_state_precision)
 
         defaults = {

@@ -66,30 +66,37 @@ def foreach_step(self, group: dict) -> None:
             eps_groups[key] = []
         eps_groups[key].append(adaptive_eps[i])
 
-    _foreach_step(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
-                  anchor_groups, eps_groups, group['lr'])
+    cfg = dict(
+        beta1=beta1, beta2=group['betas'][1],
+        use_atan2=group['use_atan2'], nesterov=group.get('nesterov', False),
+        nesterov_coef=group.get('nesterov_coef', None),
+        use_bias_correction=group.get('use_bias_correction', True),
+        fisher_wd=group.get('fisher_wd', False),
+        spectral=group.get('spectral_normalization', False),
+        cwd=group.get('centered_wd', 0.0), mutate_grads=group.get('mutate_grads', False),
+        wd=group['weight_decay'], ortho_mode=group.get('orthogonal_gradient', 'disabled'),
+        normed_mt=group.get('normed_momentum', False),
+    )
+    _adam_core(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
+               anchor_groups, eps_groups, group['lr'], cfg)
 
 
 @torch.no_grad()
-def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr) -> None:
-    beta1, beta2 = group['betas']
-    use_atan2 = group['use_atan2']
-    nesterov = group.get('nesterov', False)
-    nesterov_coef = group.get('nesterov_coef', None)
+def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr, cfg, noise_list=None) -> None:
+    beta1, beta2 = cfg['beta1'], cfg['beta2']
+    use_atan2, nesterov = cfg['use_atan2'], cfg['nesterov']
+    nesterov_coef = cfg['nesterov_coef']
     use_mt = beta1 > 0
-    use_bias_correction = group.get('use_bias_correction', True)
-    fisher_wd = group.get('fisher_wd', False)
-    cwd = group.get('centered_wd', 0.0)
-    mutate_grads = group.get('mutate_grads', False)
-
-    ortho_mode = group.get('orthogonal_gradient', 'disabled')
+    use_bias_correction, fisher_wd = cfg['use_bias_correction'], cfg['fisher_wd']
+    cwd, mutate_grads = cfg['cwd'], cfg['mutate_grads']
+    ortho_mode = cfg['ortho_mode']
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    normed_mt = group.get('normed_momentum', False)
+    normed_mt = cfg['normed_mt']
 
-    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps)
+    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps, noise_list)
 
-    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
+    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_noise) in grouped.values():
         if len(g_params) == 0:
             continue
 
@@ -114,7 +121,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         # Fused denom+scale (fh_adam_scale): one grouped launch, no full-size
         # denom temp. Off for fisher_wd (needs the materialized denom),
         # non-CUDA / fp64 / dtype-mixed buckets.
-        spectral = group.get('spectral_normalization', False)
+        spectral = cfg['spectral']
         n_bucket = len(g_params)
         scale_tensors = g_grads + g_exp_avg_sqs + (g_exp_avgs if use_mt else [])
         fused_scale = (
@@ -239,14 +246,15 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
         # None to avoid double-adding eps.
         wd_scalers = None
         if fisher_wd:
-            wd_scalers = _foreach_get_fisher_wd_scaler(group, g_params, denom, use_atan2, None)
+            wd_scalers = _foreach_get_fisher_wd_scaler({**group, 'fisher_wd': fisher_wd}, g_params, denom, use_atan2, None)
 
         # NOTE: weight decay uses the plain lr (not the bias-corrected
         # step_size), mirroring AdamW_adv which passes group['lr'] to
         # apply_parameter_update.
         group_anchors = anchor_groups.get((g_params[0].device, g_params[0].dtype), None) if cwd != 0.0 else None
         foreach_apply_parameter_update(
-            self, g_params, group, updates, lr,
+            self, g_params, group, updates, lr, wd=cfg['wd'],
             wd_scaler=wd_scalers,
             anchors=group_anchors if cwd != 0.0 else None,
+            random_int_tensors=g_noise if noise_list is not None else None,
         )

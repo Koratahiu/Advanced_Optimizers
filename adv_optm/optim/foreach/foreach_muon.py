@@ -14,10 +14,10 @@ from ...util import param_update
 from ...util.Muon_util import approx_mars
 from ...util.scaled_optm import scale_eps
 from ...util.state_util import get_state
-from ...util import Muon_AuxAdam
 from ...util.foreach.fh_cast_util import _foreach_cast_to, _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_newton_schulz import foreach_newton_schulz
+from .foreach_aux_adam import foreach_step as _foreach_step_aux_adam
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_scaled_optm import _foreach_collect_spectral_vars, foreach_scale_update
 from ...util.foreach.triton import (triton_foreach_adam_scale_, triton_foreach_atan2_,
@@ -29,7 +29,7 @@ A = 4 / math.pi
 
 @torch.no_grad()
 def foreach_step(self, group: dict) -> None:
-    """Foreach step for Muon/AdaMuon: ``is_muon`` params run the fused pipeline; aux-AdamW defers to the per-param reference helper."""
+    """Foreach step for Muon/AdaMuon: ``is_muon`` params run the fused pipeline; aux-AdamW runs the shared foreach Adam core."""
     params = [p for p in group['params'] if p.grad is not None]
     if not params:
         return
@@ -73,7 +73,8 @@ def foreach_step(self, group: dict) -> None:
 
     if adam_idx:
         _foreach_step_adam(self, group, [params[i] for i in adam_idx],
-                           [random_int_tensors[i] for i in adam_idx])
+                           [random_int_tensors[i] for i in adam_idx],
+                           [anchors[i] for i in adam_idx])
 
     if muon_idx:
         _foreach_step_muon(self, group,
@@ -83,25 +84,10 @@ def foreach_step(self, group: dict) -> None:
 
 
 @torch.no_grad()
-def _foreach_step_adam(self, group: dict, params: list, noise_list: list) -> None:
-    """Aux-AdamW subset: per-param reference step (mirrors Muon_adv's adam branch
-    in step_parameter, including the pre-generated SR noise)."""
-    beta1_adam, beta2_adam = group['adam_betas']
-    for p, noise in zip(params, noise_list):
-        state = self.state[p]
-        step = state['step']
-        if group['adam_use_bias_correction']:
-            current_step = step + 1
-            bias_correction1 = 1.0 - beta1_adam ** current_step
-            sqrt_bias_correction2 = (1.0 - beta2_adam ** current_step) ** 0.5
-        else:
-            bias_correction1 = 1.0
-            sqrt_bias_correction2 = 1.0
-        step_size = group['lr'] / bias_correction1
-        Muon_AuxAdam._adam_step_parameter(
-            self, p, p.grad, state, group, beta1_adam, beta2_adam,
-            sqrt_bias_correction2, step_size, noise, None)
-        state['step'] += 1
+def _foreach_step_adam(self, group: dict, params: list, noise_list: list,
+                       anchors: list) -> None:
+    """Aux-AdamW subset: shared foreach Adam core (adam_* keys, no normed_momentum)."""
+    _foreach_step_aux_adam(self, group, params, noise_list, anchors)
 
 
 @torch.no_grad()
