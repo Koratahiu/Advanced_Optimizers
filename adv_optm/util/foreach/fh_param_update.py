@@ -80,8 +80,7 @@ def _apply_wd_fixed_form(
         vals = _wd_vals_to_tensors(vals, ps[0].device)
         torch._foreach_addcmul_(ps, tgt, vals, value=-1.0)
     else:
-        # pure-float non-uniform: mul-then-add (addcmul differs by an opmath
-        # rounding in bf16/fp16)
+        # pure-float non-uniform: mul-then-add
         scaled = torch._foreach_mul(tgt, vals)
         torch._foreach_add_(ps, scaled, alpha=-1.0)
 
@@ -145,13 +144,7 @@ def _apply_weight_decay(
                 torch._foreach_addcmul_(wd_p, wd_target_local, masks, value=-wd_vals)
         else:
             # addcmul mirrors the reference's p.addcmul_(target, wd, value=-1.0)
-            # and avoids the full-size scaled_targets intermediate. All-float
-            # lists are NOT tensorized: uniform floats use foreach_add_'s
-            # alpha -- bitwise-equal to the reference's float-wd
-            # p.add_(target, alpha=-wd) (verified all shapes; the old
-            # mul-then-add double-rounds and is 1-2 ulp off the reference);
-            # non-uniform floats (e.g. geometric-wd per-param scalers) keep
-            # the old mul-then-add path.
+            # and avoids the full-size scaled_targets intermediate.
             if isinstance(wd_vals, Tensor):
                 torch._foreach_addcmul_(wd_p, wd_target_local, [wd_vals], value=-1.0)
             elif isinstance(wd_vals, (list, tuple)):
