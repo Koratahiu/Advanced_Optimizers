@@ -44,10 +44,7 @@ def foreach_step(self, group: dict, params: list, noise_list: list,
         nesterov=group.get('adam_nesterov', False),
         nesterov_coef=group.get('adam_nesterov_coef', None),
         use_bias_correction=group.get('adam_use_bias_correction', True),
-        # Reference quirk: _get_fisher_wd_scaler checks group['fisher_wd'],
-        # which aux groups never set (only adam_fisher_wd), so the scaler is
-        # inert on the reference path too.
-        fisher_wd=False,
+        fisher_wd=group.get('adam_fisher_wd', False),
         spectral=group.get('adam_spectral_normalization', False),
         cwd=group.get('centered_wd', 0.0),
         mutate_grads=group.get('mutate_grads', False),

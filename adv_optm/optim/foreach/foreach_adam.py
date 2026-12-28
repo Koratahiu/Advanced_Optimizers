@@ -248,9 +248,6 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
         if fisher_wd:
             wd_scalers = _foreach_get_fisher_wd_scaler({**group, 'fisher_wd': fisher_wd}, g_params, denom, use_atan2, None)
 
-        # NOTE: weight decay uses the plain lr (not the bias-corrected
-        # step_size), mirroring AdamW_adv which passes group['lr'] to
-        # apply_parameter_update.
         group_anchors = anchor_groups.get((g_params[0].device, g_params[0].dtype), None) if cwd != 0.0 else None
         foreach_apply_parameter_update(
             self, g_params, group, updates, lr, wd=cfg['wd'],
