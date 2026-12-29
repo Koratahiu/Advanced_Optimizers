@@ -33,6 +33,7 @@ def foreach_step(self, group: dict) -> None:
     exp_avgs = []
     exp_avg_sqs = []
     state_steps = []
+    clip_vals = []
     anchors = []
     adaptive_eps = []
 
@@ -42,6 +43,9 @@ def foreach_step(self, group: dict) -> None:
         if beta1 > 0:
             exp_avgs.append(state['exp_avg'])
         exp_avg_sqs.append(state['exp_avg_sq'])
+        # clip_lambda takes the plain int step (before tensorification below),
+        # so its return is a plain float (Callable[[int], float]).
+        clip_vals.append(self.clip_lambda(state['step']) if self.clip_lambda is not None else None)
         state_steps.append(torch.tensor(state['step']))
 
         # Collect anchor for centered_wd (full mode only in foreach). Keep the
@@ -71,6 +75,7 @@ def foreach_step(self, group: dict) -> None:
             exp_avgs = [exp_avgs[i] for i in keep]
             exp_avg_sqs = [exp_avg_sqs[i] for i in keep]
             state_steps = [state_steps[i] for i in keep]
+            clip_vals = [clip_vals[i] for i in keep]
             adaptive_eps = [adaptive_eps[i] for i in keep]
             anchors = [anchors[i] for i in keep] if anchors else anchors
 
@@ -88,13 +93,13 @@ def foreach_step(self, group: dict) -> None:
         eps_groups[key].append(adaptive_eps[i])
 
     _foreach_step(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
-                  anchor_groups, eps_groups, group['lr'])
+                  clip_vals, anchor_groups, eps_groups, group['lr'])
 
     for p in all_params:
         self.state[p]['step'] += 1
 
 @torch.no_grad()
-def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr) -> None:
+def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, clip_vals, anchor_groups, eps_groups, lr) -> None:
     beta1, beta2 = group['betas']
     use_atan2 = self.use_atan2
     nesterov = group.get('nesterov', False)
@@ -108,9 +113,9 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps)
+    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps, clip_vals)
 
-    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps) in grouped.values():
+    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_clip_vals) in grouped.values():
 
         # Fused denom+normalize (fh_adam_scale), reading v BEFORE the v_t
         # update below. Off for fisher_wd (needs the pre-eps denom) and for
@@ -165,17 +170,11 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
                 else:
                     g_norm = torch._foreach_div(g_grads, denom)
 
-        # Clip the DIV path only (atan2 is bounded in [-pi/2, pi/2]; the
-        # reference skips clip there). Per-param clip_lambda(step) -- steps can
-        # diverge within a group. foreach lists need device-matched tensors.
+        # Clip the div path only (atan2 is bounded in [-pi/2, pi/2]; the
+        # reference skips clip there).
         if clip_lambda is not None and not use_atan2:
-            device = g_grads[0].device
-            clip_vals = []
-            for s in g_steps:
-                cv = clip_lambda(s)
-                clip_vals.append(cv.to(device) if isinstance(cv, torch.Tensor) else torch.tensor(float(cv), device=device))
-            torch._foreach_clamp_min_(g_norm, [-cv for cv in clip_vals])
-            torch._foreach_clamp_max_(g_norm, clip_vals)
+            torch._foreach_clamp_min_(g_norm, [-cv for cv in g_clip_vals])
+            torch._foreach_clamp_max_(g_norm, g_clip_vals)
 
         # First moment update: m_t = lerp(m_{t-1}, normalized_grad, 1 - beta1)
         if use_mt:

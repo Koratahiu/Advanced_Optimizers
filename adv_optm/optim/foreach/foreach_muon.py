@@ -205,20 +205,27 @@ def _foreach_auto_projection(updates: list, params: list, group: dict) -> None:
     (foreach sign_), p=2 no-op, general p per param."""
     auto = group.get('auto_projection', False)
     base_p = group.get('kappa_p', 1.0)
-    sign_idx = []
-    for i, p in enumerate(params):
-        kp = 2.0 if (auto and p.ndim >= 4) else base_p
-        if kp == 1.0:
-            sign_idx.append(i)
-        elif kp != 2.0:
-            u = updates[i]
-            num = u.abs().pow_(kp - 1.0)
-            sgn = u.sign()
-            sgn.mul_(num)
-            den = u.norm(p=kp).pow_(kp - 1.0).clamp_min_(1e-12)
-            updates[i] = sgn.div_(den)
-    if sign_idx:
-        torch._foreach_sign_([updates[i] for i in sign_idx])
+    kappas = [2.0 if (auto and p.ndim >= 4) else base_p for p in params]
+    for k in sorted(set(kappas)):
+        idx = [i for i, kp in enumerate(kappas) if kp == k]
+        if k == 1.0:
+            torch._foreach_sign_([updates[i] for i in idx])
+        elif k == 2.0:
+            continue  # spherical: no-op (Newton-Schulz normalizes it)
+        else:
+            # General p: direction = sign(x) * |x|^(p-1), renormalized by
+            # ||x||_p^(p-1) -- batched, mirroring foreach_lion's general-p path.
+            sub = [updates[i] for i in idx]
+            sgn = torch._foreach_sign(sub)
+            absx = torch._foreach_abs(sub)
+            torch._foreach_pow_(absx, k - 1.0)
+            torch._foreach_mul_(sgn, absx)
+            den = torch._foreach_norm(sub, k)
+            torch._foreach_pow_(den, k - 1.0)
+            torch._foreach_clamp_min_(den, 1e-12)
+            torch._foreach_div_(sgn, den)
+            for j, i in enumerate(idx):
+                updates[i] = sgn[j]
 
 
 @torch.no_grad()

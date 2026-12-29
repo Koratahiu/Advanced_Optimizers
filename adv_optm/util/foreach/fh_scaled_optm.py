@@ -279,8 +279,8 @@ def apply_foreach_spectral_riemannian_oft(
         # power-iteration vectors persist across steps. Rebinding the local
         # list would discard the update (the state lists are rebuilt from
         # self.state[p] on every step).
-        for idx, i in enumerate(indices):
-            v_state[i].copy_(v_3d[idx].squeeze(-1))
+        torch._foreach_copy_(
+            [v_state[i] for i in indices], [t.squeeze(-1) for t in v_3d])
 
         # Power Iteration - Update u (Left Singular Vector)
         u_raws_pre = triton_foreach_bmm(G_list, v_3d)
@@ -308,9 +308,10 @@ def apply_foreach_spectral_riemannian_oft(
         sigma_list = triton_foreach_sum(torch._foreach_mul(u_3d, u_raws_for_sigma), dim=1)
 
         # Squeeze back to 2D and write into the state tensors in-place
-        for idx, i in enumerate(indices):
-            u_state[i].copy_(u_3d[idx].squeeze(-1))
-            v_state[i].copy_(v_3d[idx].squeeze(-1))
+        torch._foreach_copy_(
+            [u_state[i] for i in indices], [t.squeeze(-1) for t in u_3d])
+        torch._foreach_copy_(
+            [v_state[i] for i in indices], [t.squeeze(-1) for t in v_3d])
 
         # Scale updates using foreach operations
         # Per-param scale factors (different OFT layers can have different scales)

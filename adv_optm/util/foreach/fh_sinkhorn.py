@@ -355,10 +355,14 @@ def _build_oft_blocks(
 
 def _gather_oft_blocks(updates: list[Tensor], Gs: list[Tensor], block_size: int) -> None:
     """Gathers the upper-triangular entries of the skew-symmetric blocks back
-    into the packed updates (in-place)."""
+    into the packed updates (in-place). The advanced indexing still runs
+    per tensor (batch sizes vary within a group), but the copy back is one
+    batched _foreach_copy_ instead of one copy_ per tensor."""
+    gathered = []
     for u, G in zip(updates, Gs):
         rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
-        u.copy_(G[batch_idx, rows, cols])
+        gathered.append(G[batch_idx, rows, cols])
+    torch._foreach_copy_(updates, gathered)
 
 
 def _foreach_oft_sinkhorn_iters(
@@ -433,9 +437,11 @@ def _foreach_oft_sinkhorn_group(
     # Global L2 normalization: update *= sqrt(numel) / max(||update||_2, 1e-12)
     norms = triton_foreach_norm([u.reshape(-1) for u in updates], dim=0, keepdim=True)
     torch._foreach_clamp_min_(norms, 1e-12)
-    targets = [torch.full_like(nm, math.sqrt(u.numel())) for nm, u in zip(norms, updates)]
-    torch._foreach_div_(targets, norms)
-    torch._foreach_mul_(updates, targets)
+    # norms are discarded after this: reciprocal in place, then scale by
+    # sqrt(numel) via a batched float-list mul.
+    torch._foreach_reciprocal_(norms)
+    torch._foreach_mul_(norms, [math.sqrt(u.numel()) for u in updates])
+    torch._foreach_mul_(updates, norms)
     return updates
 
 
@@ -603,9 +609,12 @@ def _foreach_spectral_oft_sinkhorn_group(
 
     # Write the power-iteration state back in-place (the lists above are
     # rebuilt from self.state[p] every step; the state tensors persist)
-    for p, nu, nv in zip(params, next_u, next_v):
-        self.state[p]['spectral_u'].copy_(nu.squeeze(-1))
-        self.state[p]['spectral_v'].copy_(nv.squeeze(-1))
+    torch._foreach_copy_(
+        [self.state[p]['spectral_u'] for p in params],
+        [t.squeeze(-1) for t in next_u])
+    torch._foreach_copy_(
+        [self.state[p]['spectral_v'] for p in params],
+        [t.squeeze(-1) for t in next_v])
 
     # ---- Spectral scaling ----
     # sigma = sum(next_u * u_raw, dim=1) -> (batch, 1), the per-block spectral
