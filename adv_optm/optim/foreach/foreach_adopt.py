@@ -135,7 +135,7 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             and len({t.dtype for t in scale_tensors}) == 1
         )
         if fused_norm:
-            eps_list = [0.0] * n_bucket if use_atan2 else list(eps_groups[(g_params[0].device, g_params[0].dtype)])
+            eps_list = [0.0] * n_bucket if use_atan2 else eps_groups[(g_params[0].device, g_params[0].dtype)]
             g_norm = [torch.empty_like(t) for t in g_grads]
             triton_foreach_adam_scale_(g_grads, g_norm, g_exp_avg_sqs, [1.0] * n_bucket, eps_list, [1.0] * n_bucket, use_atan2)
         else:

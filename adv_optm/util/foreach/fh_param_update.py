@@ -20,7 +20,7 @@ def _wd_vals_to_tensors(vals: list, device: torch.device) -> list:
     float_idx = [i for i, v in enumerate(vals) if not isinstance(v, Tensor)]
     if not float_idx:
         return vals
-    out = list(vals)
+    out = vals[:]
     buf = torch.tensor([float(vals[i]) for i in float_idx], device=device, dtype=torch.float32)
     for i, x in zip(float_idx, buf.unbind(0)):
         out[i] = x
@@ -40,7 +40,7 @@ def _pick_wd_form(scaled_wd) -> str | None:
     """Wd op form from the FULL list: 'alpha' (uniform floats) / 'mulsub' (else) / None, so fused and fallback paths apply the same op."""
     if scaled_wd is None:
         return None
-    vals = list(scaled_wd) if isinstance(scaled_wd, (list, tuple)) else [scaled_wd]
+    vals = scaled_wd if isinstance(scaled_wd, (list, tuple)) else [scaled_wd]
     vals = [v for v in vals if v is not None]
     if not vals:
         return None
@@ -60,7 +60,7 @@ def _apply_wd_fixed_form(
 ) -> None:
     """Standard wd on subset idx with op form FIXED by wd_form (from the full list)."""
     wd_list = (
-        list(scaled_wd) if isinstance(scaled_wd, (list, tuple)) else [scaled_wd] * len(params)
+        scaled_wd if isinstance(scaled_wd, (list, tuple)) else [scaled_wd] * len(params)
     )
     keep = [i for i in idx if wd_list[i] is not None]
     if not keep:
@@ -190,7 +190,7 @@ def _apply_weight_decay(
             decay_target = cwd_target
         else:
             # Dequantize anchors to the compute dtype
-            anchor = _foreach_cast_to(list(anchors), [t.dtype for t in cwd_p])
+            anchor = _foreach_cast_to(anchors, [t.dtype for t in cwd_p])
             decay_target = torch._foreach_sub(cwd_p, anchor)
 
         del anchors
@@ -319,7 +319,7 @@ def foreach_apply_parameter_update(
     if wd_target is not None:
         wd_target_list = (
             [wd_target] * len(params) if not isinstance(wd_target, (list, tuple))
-            else list(wd_target)
+            else wd_target
         )
     if stochastic_rounding:
         sr_idx = [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
@@ -380,7 +380,7 @@ def foreach_apply_parameter_update(
                 # copies (foreach needs homogeneous dtypes and the reference
                 # applies decay to update_fp32).
                 up = _foreach_cast_to([params[i] for i in sr_idx], [torch.float32] * len(sr_idx))
-                p_calc = list(params)
+                p_calc = params[:]
                 for i, x in zip(sr_idx, up):
                     p_calc[i] = x
                 update = _foreach_cast_to(

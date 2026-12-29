@@ -5,16 +5,16 @@ from __future__ import annotations
 import torch
 
 
-def _foreach_cast_to(ts: list[torch.Tensor], dtypes: list[torch.dtype]) -> list[torch.Tensor]:
+def _foreach_cast_to(ts: list[torch.Tensor] | tuple[torch.Tensor, ...], dtypes: list[torch.dtype]) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
     """Per-tensor dtype cast via one torch._foreach_copy_ launch; dtype-matching tensors returned as-is (like .to()); empty_like preserves strides."""
     idx = [i for i, (t, d) in enumerate(zip(ts, dtypes)) if t.dtype != d]
     if not idx:
-        return list(ts)
+        return ts
     bufs = torch._foreach_copy_(
         [torch.empty_like(ts[i], dtype=dtypes[i]) for i in idx],
         [ts[i] for i in idx],
     )
-    out = list(ts)
+    out = [t for t in ts]
     for i, x in zip(idx, bufs):
         out[i] = x
     return out

@@ -14,10 +14,10 @@ def foreach_scale_update(
     u_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     v_state: list[Tensor] | tuple[Tensor, ...] | None = None,
     target_scale: list | None = None,
-) -> list[Tensor, ...]:
+) -> list[Tensor] | tuple[Tensor, ...]:
     """Adaptive scaling by param role (DoRA / OFT / spectral / vector); buckets processed independently and reassembled in original order."""
     if not params:
-        return list(update)
+        return update
 
     # Classify params by role, keeping per-param indices so each group can be
     # processed independently and reassembled in the original order. The
@@ -38,7 +38,7 @@ def foreach_scale_update(
         else:
             spec_idx.append(i)
 
-    results = list(update)
+    results = [u for u in update]
 
     # lr may be a per-parameter list (e.g. bias-corrected step sizes); subset
     # it to each bucket's indices before use.
@@ -249,7 +249,7 @@ def apply_foreach_spectral_riemannian_oft(
             G_list.append(torch.empty(upd_flat.shape[0], block_size, block_size, device=device, dtype=dtype))
         torch._foreach_zero_(G_list)
         triton_foreach_index_put_(G_list, update_flat_list, block_size)
-        G_list = list(torch._foreach_sub(G_list, [g.transpose(-2, -1) for g in G_list]))
+        G_list = torch._foreach_sub(G_list, [g.transpose(-2, -1) for g in G_list])
 
         # Index into u/v states for this group only
         g_u_state = [u_state[i] for i in indices]

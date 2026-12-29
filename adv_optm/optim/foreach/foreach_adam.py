@@ -135,7 +135,7 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
         )
         if fused_scale:
             sbc_list = sbc2s if sbc2s is not None else [1.0] * n_bucket
-            eps_list = [0.0] * n_bucket if use_atan2 else list(eps_groups[(g_params[0].device, g_params[0].dtype)])
+            eps_list = [0.0] * n_bucket if use_atan2 else eps_groups[(g_params[0].device, g_params[0].dtype)]
             one_list = [1.0] * n_bucket
             if normed_mt:
                 # normalize the (dead) grads; step scaling folds into the
@@ -169,7 +169,7 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
                 elif use_atan2:
                     step_list = [s * A for s in step_sizes]
                 else:
-                    step_list = list(step_sizes)
+                    step_list = step_sizes
                 if use_mt:
                     torch._foreach_lerp_(g_exp_avgs, g_grads, 1.0 - beta1)
                     if mutate_grads and not nesterov:

@@ -22,24 +22,23 @@ def _resolve_kappas(params: list[torch.Tensor], group: dict) -> list[float]:
 
 def _foreach_lion_k_update(
     params: list[torch.Tensor],
-    updates: list[torch.Tensor],
+    updates: list[torch.Tensor] | tuple[torch.Tensor, ...],
     kappas: list[float],
-) -> list[torch.Tensor]:
+) -> list[torch.Tensor] | tuple[torch.Tensor, ...]:
     """
     Foreach mirror of util.lion_k._get_lion_k_update (auto_scale=True),
     bucketed by kappa value since auto_kappa_p can mix p=1.0/p=2.0 params
     within one group. Operates in-place on `updates` for the sign/spherical
-    branches and returns a fresh list for the general-p branch (matching the
-    reference, which builds `num` out-of-place there).
+    branches.
     """
     EPS = 1e-12
-    updates = list(updates)  # torch._foreach_* returns tuples; we need item assignment below
     uniq = sorted(set(kappas))
     if len(uniq) == 1 and uniq[0] == 1.0:
         # Standard Lion (p=1): sign update
         torch._foreach_sign_(updates)
         return updates
 
+    results: list[torch.Tensor] | None = None
     for k in uniq:
         idx = [i for i, kp in enumerate(kappas) if kp == k]
         if k == 1.0:
@@ -62,9 +61,11 @@ def _foreach_lion_k_update(
             torch._foreach_clamp_min_(norms, EPS)
             torch._foreach_div_(sgn, norms)
             torch._foreach_mul_(sgn, [math.sqrt(params[i].numel()) for i in idx])
+            if results is None:
+                results = [u for u in updates]
             for j, i in enumerate(idx):
-                updates[i] = sgn[j]
-    return updates
+                results[i] = sgn[j]
+    return results if results is not None else updates
 
 
 @torch.no_grad()

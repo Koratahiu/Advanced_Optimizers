@@ -420,8 +420,8 @@ def triton_foreach_baddbmm(
             f"triton_foreach_baddbmm: list lengths differ "
             f"({len(input_list)} vs {n} vs {len(b_list)})"
         )
-    betas = list(beta) if isinstance(beta, (list, tuple)) else [beta] * n
-    alphas = list(alpha) if isinstance(alpha, (list, tuple)) else [alpha] * n
+    betas = beta if isinstance(beta, (list, tuple)) else [beta] * n
+    alphas = alpha if isinstance(alpha, (list, tuple)) else [alpha] * n
     if len(betas) != n or len(alphas) != n:
         raise RuntimeError(
             f"triton_foreach_baddbmm: beta/alpha length mismatch "
@@ -430,9 +430,9 @@ def triton_foreach_baddbmm(
     # No-input pairs: force beta = 0 (matches torch's "input ignored when beta == 0").
     betas = [0.0 if inp is None else betas[i] for i, inp in enumerate(input_list)]
 
-    compute_dtypes = (list(compute_dtype) if isinstance(compute_dtype, (list, tuple))
+    compute_dtypes = (compute_dtype if isinstance(compute_dtype, (list, tuple))
                       else [compute_dtype] * n)
-    out_dtypes = (list(out_dtype) if isinstance(out_dtype, (list, tuple))
+    out_dtypes = (out_dtype if isinstance(out_dtype, (list, tuple))
                   else [out_dtype] * n)
     if len(compute_dtypes) != n or len(out_dtypes) != n:
         raise RuntimeError(

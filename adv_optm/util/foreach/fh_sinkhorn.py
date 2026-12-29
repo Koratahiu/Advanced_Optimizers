@@ -184,10 +184,7 @@ def _foreach_ortho_project_matrix(
     along `dim` and restores the original norm.
     """
     # Resolve per-tensor dims
-    if isinstance(dim, int):
-        dims = [dim] * len(grads)
-    else:
-        dims = list(dim)
+    dims = [dim] * len(grads) if isinstance(dim, int) else dim
 
     target_norm = torch._foreach_zero_([torch.empty_like(g_i[:, :1]) for g_i in grads])
     torch._foreach_add_(target_norm, scale_factors)
@@ -336,7 +333,7 @@ def _build_oft_blocks(
     Gs = [torch.empty(u.shape[0], block_size, block_size, device=u.device, dtype=u.dtype) for u in updates]
     torch._foreach_zero_(Gs)
     triton_foreach_index_put_(Gs, updates, block_size)
-    Gs = list(torch._foreach_sub(Gs, [g.mT for g in Gs]))
+    Gs = torch._foreach_sub(Gs, [g.mT for g in Gs])
 
     Qs: list[Tensor] | None = None
     q_norm_sq: list[Tensor] | None = None
@@ -345,7 +342,7 @@ def _build_oft_blocks(
         Qs = [torch.empty_like(g) for g in Gs]
         torch._foreach_zero_(Qs)
         triton_foreach_index_put_(Qs, [p.view(p.shape[0], -1) for p in params], block_size)
-        Qs = list(torch._foreach_sub(Qs, [q.mT for q in Qs]))
+        Qs = torch._foreach_sub(Qs, [q.mT for q in Qs])
         # Fused sum-of-squares per block
         q_norm_sq = triton_foreach_prodsum(
             [t.view(t.shape[0], -1) for t in Qs], None, dim=1, keepdim=True)
