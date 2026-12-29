@@ -1081,52 +1081,58 @@ def test_mutate_grads_on_mutates_grads():
         assert changed, f"{cls.__name__}: mutate_grads=True did not mutate p.grad"
 
 
-# ---------------------------------------------------------------- SR fused apply
+# ---------------------------------------------------------------- SR split-foreach apply
 
-def test_sr_apply_kernel_bitwise():
-    # triton_foreach_sr_apply_ must be BITWISE identical to the upcast path it
-    # replaces: fp32 upcast + _foreach_add_(alpha=-1) + _copy_stochastic_core_.
-    # NOTE: _copy_stochastic_core_(inplace=True) mutates the noise tensor, so
-    # the reference gets a clone.
-    from adv_optm.util.foreach.triton import triton_foreach_sr_apply_
+def test_foreach_bitwise_and_kernel_bitwise():
+    # triton_foreach_bitwise_and_ must match the per-tensor loop BITWISE on
+    # heterogeneous/odd shapes, including the first (autotuned) call -- the
+    # op is idempotent, so do_bench re-runs cannot compound it.
+    from adv_optm.util.foreach.triton import triton_foreach_bitwise_and_
+
+    torch.manual_seed(0)
+    shapes = [(8, 16), (16,), (4, 4, 4), (1024, 1023), (1,), (3, 5, 7, 2), (7,)]
+    xs = [torch.randint(-2**31, 2**31 - 1, s, device=DEV, dtype=torch.int32)
+          for s in shapes]
+    ref = [x.clone() for x in xs]
+    for r in ref:
+        r.bitwise_and_(-65536)
+    triton_foreach_bitwise_and_(xs, -65536)
+    assert all(torch.equal(a, b) for a, b in zip(xs, ref)), \
+        "triton_foreach_bitwise_and_ diverges from per-tensor loop"
+    # second value, reusing the same tensors (mask is a fixed point)
+    triton_foreach_bitwise_and_(xs, -65536)
+    assert all(torch.equal(a, b) for a, b in zip(xs, ref)), \
+        "triton_foreach_bitwise_and_ not idempotent on second call"
+
+
+def test_foreach_stochastic_round_bitwise():
+    # _foreach_stochastic_round_ must be BITWISE identical to the per-param
+    # _copy_stochastic_core_: int32 views + _foreach_add_(noise) +
+    # bitwise_and_(-65536) + _foreach_copy_ back to bf16. Unlike the core's
+    # inplace path, the noise tensors are not mutated.
+    from adv_optm.util.foreach.fh_param_update import _foreach_stochastic_round_
 
     shapes = [(8, 16), (16,), (4, 4, 4), (1024, 1023), (1,), (3, 5, 7, 2)]
-    for udt in (torch.bfloat16, torch.float32):
-        torch.manual_seed(0)
-        targets = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
-        sources = [torch.randn(s, device=DEV, dtype=udt) * 0.5 for s in shapes]
-        noises = [param_update._get_random_int_for_sr(t) for t in targets]
-        ref_t = [t.clone() for t in targets]
-        ref_p = [t.float() for t in targets]
-        ref_u = [u.float() for u in sources]
-        torch._foreach_add_(ref_p, ref_u, alpha=-1.0)
-        for i, (t, p, nz) in enumerate(zip(ref_t, ref_p, noises)):
-            param_update._copy_stochastic_core_(t, p, nz.clone(), inplace=True)
-        triton_foreach_sr_apply_(targets, sources, noises)
-        assert all(torch.equal(a, b) for a, b in zip(targets, ref_t)), \
-            f"sr_apply kernel diverges from upcast path (source {udt})"
-
-    # mixed source dtypes in one call (two buckets)
-    torch.manual_seed(1)
+    torch.manual_seed(0)
     targets = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
-    sources = [torch.randn(s, device=DEV, dtype=(torch.bfloat16 if i % 2 else torch.float32)) * 0.5
-               for i, s in enumerate(shapes)]
+    sources = [torch.randn(s, device=DEV, dtype=torch.float32) * 0.5 for s in shapes]
     noises = [param_update._get_random_int_for_sr(t) for t in targets]
+    noise_snap = [n.clone() for n in noises]
     ref_t = [t.clone() for t in targets]
-    ref_p = [t.float() for t in targets]
-    ref_u = [u.float() for u in sources]
-    torch._foreach_add_(ref_p, ref_u, alpha=-1.0)
-    for i, (t, p, nz) in enumerate(zip(ref_t, ref_p, noises)):
-        param_update._copy_stochastic_core_(t, p, nz.clone(), inplace=True)
-    triton_foreach_sr_apply_(targets, sources, noises)
-    assert all(torch.equal(a, b) for a, b in zip(targets, ref_t)), "sr_apply mixed-dtype buckets"
+    for t, s, nz in zip(ref_t, sources, noises):
+        param_update._copy_stochastic_core_(t, s, nz.clone(), inplace=True)
+    _foreach_stochastic_round_(targets, sources, noises)
+    assert all(torch.equal(a, b) for a, b in zip(targets, ref_t)), \
+        "_foreach_stochastic_round_ diverges from _copy_stochastic_core_"
+    assert all(torch.equal(a, b) for a, b in zip(noises, noise_snap)), \
+        "_foreach_stochastic_round_ mutated the noise tensors"
 
 
-def test_sr_fused_apply_e2e_bitwise():
-    # E2E: bf16 params + SR + wd=0 take the fused path; params must match the
-    # reference BITWISE (noise is pre-drawn in sr_idx order == the reference's
-    # per-param consumption, and the kernel replicates the SR core exactly).
-    # wd != 0 also fuses now (test_sr_fused_apply_wd_bitwise).
+def test_sr_split_apply_e2e_bitwise():
+    # E2E: bf16 params + SR + wd=0 take the split-foreach path (fp32
+    # upcast + _apply_weight_decay + _foreach_add_ + batched SR rounding);
+    # params must match the reference BITWISE (noise is drawn in sr_idx
+    # order == the reference's per-param consumption).
     _run_pair(
         Muon_adv,
         dict(lr=0.1, stochastic_rounding=True),
@@ -1147,10 +1153,10 @@ def test_sr_fused_apply_e2e_bitwise():
     )
 
 
-def test_sr_fused_apply_wd_muon():
-    # Muon + bf16 + SR + weight_decay: matrix bucket fuses wd into the SR
-    # apply kernel; vector bucket carries wd=None (skipped bitwise-
-    # identically by the kernel's per-group zero check). Parity bitwise.
+def test_sr_split_apply_wd_muon():
+    # Muon + bf16 + SR + weight_decay: wd is applied on the fp32 upcasts
+    # via _apply_weight_decay (per-param wd=None entries skipped); parity
+    # bitwise.
     _run_pair(
         Muon_adv,
         dict(lr=0.1, weight_decay=0.1, stochastic_rounding=True),
@@ -1159,13 +1165,9 @@ def test_sr_fused_apply_wd_muon():
     )
 
 
-def test_sr_fused_apply_wd_bitwise():
-    # E2E: bf16 params + SR + standard weight decay now take the FUSED path
-    # (the wd scalar is folded into the SR-apply kernel); params must match
-    # the reference BITWISE. Uniform floats use the alpha form
-    # (tl.math.fma(-w, target, p), bitwise == torch._foreach_add_(p, target,
-    # alpha=-w)); the kernel then subtracts the update and SR-rounds, all in
-    # registers -- no fp32 upcast temporaries.
+def test_sr_split_apply_wd_bitwise():
+    # E2E: bf16 params + SR + standard weight decay take the split-foreach
+    # path; params must match the reference BITWISE.
     _run_pair(
         AdamW_adv,
         dict(lr=0.1, weight_decay=0.1, stochastic_rounding=True),
@@ -1178,8 +1180,8 @@ def test_sr_fused_apply_wd_bitwise():
         dtypes=[torch.bfloat16] * 3,
         rtol=0.0, atol=0.0,
     )
-    # Mixed-dtype bucket: bf16 params fuse, fp32 params take the torch wd
-    # path (_apply_wd_fixed_form). The pre-existing AdamW fp32 foreach-vs-
+    # Mixed-dtype bucket: bf16 params upcast to fp32, fp32 params take the
+    # plain torch wd path. The pre-existing AdamW fp32 foreach-vs-
     # reference ~1-ulp drift (_foreach_div_ float-list rounding, documented
     # in test_adam_fused_norm_e2e_bitwise) needs a small atol.
     _run_pair(
@@ -1189,7 +1191,7 @@ def test_sr_fused_apply_wd_bitwise():
         rtol=0.0, atol=1e-6,
     )
     # SignSGD geometric_wd: per-param wd_target tensors override the decay
-    # target (kernel decay-target table); SR noise pre-drawn interleaved.
+    # target; SR noise drawn interleaved in param order.
     _run_pair(
         SignSGD_adv,
         dict(lr=0.1, momentum=0.9, stochastic_sign=True, geometric_wd=True,
@@ -1199,8 +1201,9 @@ def test_sr_fused_apply_wd_bitwise():
     )
 
 
-def test_sr_fused_apply_wd_fallbacks():
-    # Fused-wd gate FALLBACKS (upcast path) -- parity still holds:
+def test_sr_split_apply_all_decay_kinds():
+    # All decay kinds take the same split-foreach path (wd applied on the
+    # fp32 upcasts by _apply_weight_decay) -- parity holds for:
     #   * cautious_wd (update-sign mask),
     #   * centered_wd (anchor dequant),
     #   * fisher_wd (FULL-SHAPE per-element scaler, not a per-group scalar).
@@ -1222,148 +1225,6 @@ def test_sr_fused_apply_wd_fallbacks():
         dtypes=[torch.bfloat16] * 3,
         rtol=RTOL_BF16,
     )
-
-
-def test_sr_wd_kernel_bitwise():
-    # Unit: triton_foreach_sr_apply_ with wd, per form, vs the upcast torch
-    # chain (fp32 upcast -> wd -> update -> _copy_stochastic_core_), BITWISE.
-    # Covers: alpha (uniform floats), mulsub (non-uniform floats / 0-dim
-    # tensors / mixed), None and 0.0 entries (skipped bitwise-identically),
-    # decay_targets override, fp32 sources. Also asserts the mulsub kernel
-    # form equals BOTH non-fused wd paths (mul-then-add == addcmul).
-    from adv_optm.util.foreach.triton import triton_foreach_sr_apply_
-    from adv_optm.util import param_update
-    from adv_optm.util.foreach.fh_param_update import _wd_vals_to_tensors
-    torch.manual_seed(0)
-    shapes = [(8, 16), (16,), (4, 4, 4)]
-
-    def make_inputs(dtype_u=torch.bfloat16):
-        ps = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
-        ts = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
-        us = [torch.randn(s, device=DEV, dtype=dtype_u) for s in shapes]
-        nzs = [param_update._get_random_int_for_sr(p) for p in ps]
-        return ps, ts, us, nzs
-
-    def ref_chain(ps, ts, us, nzs, wd_vals, form, wd_targets=None):
-        """Upcast path mirror: fp32 upcast -> standard wd -> update -> SR."""
-        out = [p.clone() for p in ps]
-        pc = [p.float() for p in out]
-        tgt = [
-            (wd_targets[i] if wd_targets is not None else ps[i]).float()
-            for i in range(len(ps))
-        ]
-        active = [i for i, v in enumerate(wd_vals) if v is not None]
-        if active:
-            vals = [wd_vals[i] for i in active]
-            tg = [tgt[i] for i in active]
-            pa = [pc[i] for i in active]
-            if form == 'alpha':
-                torch._foreach_add_(pa, tg, alpha=-vals[0])
-            elif all(isinstance(v, torch.Tensor) for v in vals):
-                torch._foreach_addcmul_(pa, tg, vals, value=-1.0)
-            elif all(isinstance(v, float) for v in vals):
-                # non-fused mul-then-add path for pure-float non-uniform lists
-                scaled = torch._foreach_mul(pa, vals)
-                torch._foreach_add_(pa, scaled, alpha=-1.0)
-            else:
-                # mixed float/tensor: tensorize like _wd_vals_to_tensors, addcmul
-                vals = _wd_vals_to_tensors(vals, DEV)
-                torch._foreach_addcmul_(pa, tg, vals, value=-1.0)
-        torch._foreach_add_(pc, us, alpha=-1.0)
-        for p, p32, nz in zip(out, pc, nzs):
-            # _copy_stochastic_core_ MUTATES the noise -- clone per consumer
-            param_update._copy_stochastic_core_(p, p32, nz.clone(), inplace=True)
-        return out
-
-    def fused(ps, us, nzs, wd_vals, form, wd_targets=None, dtype_u=torch.bfloat16):
-        out = [p.clone() for p in ps]
-        nz = [n.clone() for n in nzs]
-        triton_foreach_sr_apply_(
-            out, us, nz, wd=wd_vals, wd_form=form, decay_targets=wd_targets,
-        )
-        return out
-
-    t3 = lambda v: torch.tensor(v, device=DEV, dtype=torch.float32)
-    cases = [
-        # (wd list, form, decay_targets, source dtype)
-        ([0.037, 0.037, 0.037], 'alpha', None, torch.bfloat16),
-        ([0.037, 0.011, 0.029], 'mulsub', None, torch.bfloat16),
-        ([t3(0.037), t3(0.011), t3(0.029)], 'mulsub', None, torch.bfloat16),
-        ([0.037, t3(0.011), 0.029], 'mulsub', None, torch.bfloat16),
-        ([None, 0.011, 0.029], 'mulsub', None, torch.bfloat16),
-        ([0.0, 0.011, 0.029], 'mulsub', None, torch.bfloat16),
-        ([0.037, 0.037, 0.037], 'alpha', None, torch.float32),
-    ]
-    for wd_vals, form, wd_targets, dtype_u in cases:
-        ps, ts, us, nzs = make_inputs(dtype_u)
-        r = ref_chain(ps, ts, us, nzs, wd_vals, form, wd_targets)
-        f = fused(ps, us, nzs, wd_vals, form, wd_targets, dtype_u)
-        for i, (a, b) in enumerate(zip(r, f)):
-            assert torch.equal(a, b), f"wd kernel {form} case {i} shape {shapes[i]}"
-
-    # decay_targets override (SignSGD geometric-wd style): alpha form with
-    # explicit bf16 targets
-    ps, ts, us, nzs = make_inputs()
-    tg = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
-    r = ref_chain(ps, ts, us, nzs, [0.037] * 3, 'alpha', wd_targets=tg)
-    f = fused(ps, us, nzs, [0.037] * 3, 'alpha', wd_targets=tg)
-    for i, (a, b) in enumerate(zip(r, f)):
-        assert torch.equal(a, b), f"decay_targets override case {i}"
-
-    # mulsub kernel form == both non-fused wd paths in FP32 (probe_wd_forms:
-    # both are p - round(w*t) in fp32). NOTE: in bf16/fp16 the two torch
-    # forms differ by opmath rounding -- hence _apply_wd_fixed_form mirrors
-    # the non-fused branch structure instead of using addcmul for floats.
-    ps, ts, us, nzs = make_inputs()
-    wd_vals = [0.037, 0.011, 0.029]
-    pc_a = [p.float() for p in ps]
-    pc_b = [p.float() for p in ps]
-    # mul-then-add (non-fused non-uniform-float path)
-    scaled = torch._foreach_mul([p.float() for p in ps], wd_vals)
-    torch._foreach_add_(pc_a, scaled, alpha=-1.0)
-    # addcmul (tensorized -- _wd_vals_to_tensors leaves pure-float lists
-    # unchanged, so build the 0-dim fp32 views directly)
-    tv = [t3(v) for v in wd_vals]
-    torch._foreach_addcmul_(pc_b, [p.float() for p in ps], tv, value=-1.0)
-    for i, (a, b) in enumerate(zip(pc_a, pc_b)):
-        assert torch.equal(a, b), f"mul-add vs addcmul form mismatch at {i}"
-
-
-def test_wd_fixed_form_matches_nonfused():
-    # _apply_wd_fixed_form (the fused path's non-SR wd application) must be
-    # bitwise-identical to the non-fused _apply_weight_decay ops for the same
-    # full list -- including the pure-float non-uniform case, where the
-    # non-fused path uses mul-then-add (the fixed form's addcmul is
-    # bitwise-equal to it; _wd_vals_to_tensors leaves pure-float lists
-    # unchanged, so the fixed form tensorizes them itself).
-    from adv_optm.util.foreach.fh_param_update import (
-        _apply_wd_fixed_form, _apply_weight_decay, _pick_wd_form,
-    )
-    torch.manual_seed(0)
-    shapes = [(8, 16), (16,), (4, 4, 4)]
-    t3 = lambda v: torch.tensor(v, device=DEV, dtype=torch.float32)
-    cases = [
-        ([0.037, 0.037, 0.037], 'alpha'),
-        ([0.037, 0.011, 0.029], 'mulsub'),              # pure-float non-uniform
-        ([t3(0.037), t3(0.011), t3(0.029)], 'mulsub'),  # 0-dim tensors
-        ([0.037, t3(0.011), 0.029], 'mulsub'),          # mixed float/tensor
-        ([0.0, 0.011, 0.029], 'mulsub'),                # zero entry
-        ([None, 0.011, 0.029], 'mulsub'),               # None entry
-    ]
-    for wd_list, form in cases:
-        assert _pick_wd_form(wd_list) == form, wd_list
-        ps = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
-        idx = [1, 2]  # subset (e.g. the non-SR params of a fused bucket)
-        a = [p.clone() for p in ps]
-        b = [p.clone() for p in ps]
-        _apply_wd_fixed_form(a, wd_list, form, None, idx)
-        # update_calc unused for non-cautious standard wd, but
-        # _apply_weight_decay subscripts it -- pass dummies
-        upd = [torch.randn_like(p) for p in ps]
-        _apply_weight_decay(b, upd, {}, wd_list, None, None, None, None)
-        for i in idx:
-            assert torch.equal(a[i], b[i]), f"fixed-form mismatch ({form}) at {i}"
-        assert torch.equal(a[0], ps[0]), "fixed-form touched a non-subset param"
 
 
 def test_adam_scale_kernel_bitwise():

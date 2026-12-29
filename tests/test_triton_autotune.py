@@ -37,7 +37,6 @@ from adv_optm.util.foreach.triton import (
     triton_foreach_index_put_,
     triton_foreach_ns_prep,
     triton_foreach_prodsum,
-    triton_foreach_sr_apply_,
     triton_foreach_sum,
 )
 from adv_optm.util.foreach.triton.fh_atan2 import triton_vector_atan2_
@@ -299,21 +298,6 @@ def test_adam_scale_bitwise_first_call():
     triton_foreach_adam_scale_(ins, outs, vs, sbc2s, eps, steps, use_atan2=False)
     for o, r in zip(outs, ref_outs):
         assert torch.equal(o, r), "adam_scale not bitwise on first (autotuned) call"
-
-
-def test_sr_apply_bitwise_first_call():
-    targets = [torch.randn(64, 1000, device="cuda").to(torch.bfloat16) for _ in range(2)]
-    sources = [torch.randn(64, 1000, device="cuda") for _ in range(2)]
-    noise = [torch.randint(-128, 128, (64, 1000), device="cuda", dtype=torch.int32)
-             for _ in range(2)]
-    ref = [t.clone() for t in targets]
-    for t, u, n in zip(ref, sources, noise):
-        d = (t.float() - u.float()).view(torch.int32)
-        res = ((n + d) & -65536).view(torch.float32).to(torch.bfloat16)
-        t.copy_(res)
-    triton_foreach_sr_apply_(targets, sources, noise)
-    for t, r in zip(targets, ref):
-        assert torch.equal(t, r), "sr_apply not bitwise on first (autotuned) call"
 
 
 def test_ns_prep_vs_reference():

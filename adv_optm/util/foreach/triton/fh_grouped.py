@@ -128,7 +128,7 @@ def _autotune_do_bench(fn, quantiles):
 
 
 def _elem_configs():
-    """Elementwise grouped kernels (adam_scale / sr_apply / ns_prep): BLOCK x warps."""
+    """Elementwise grouped kernels (adam_scale / ns_prep): BLOCK x warps."""
     return [
         triton.Config({"BLOCK": b}, num_warps=w, num_stages=1)
         for b in (256, 512, 1024, 2048, 4096)
@@ -262,7 +262,7 @@ def _prune_gemv(configs, nargs, **kwargs):
 
 class _RestoreState:
     """Snapshot/restore hook pair for in-place kernels whose tensors sit behind
-    pointer tables (adam_scale / sr_apply / fused atan2): the autotuner
+    pointer tables (adam_scale / fused atan2): the autotuner
     re-runs the kernel during benchmarking, which would compound in-place
     updates. Set ``.tensors`` before each launch; pre/post hooks clone and
     restore them around every config trial (see triton.autotune hooks)."""
