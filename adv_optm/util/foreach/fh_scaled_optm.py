@@ -3,9 +3,9 @@ from torch import Tensor
 
 import math
 
-from .. import scaled_optm
 from .fh_cast_util import _foreach_cast_to
-from .triton import triton_foreach_bmm, triton_foreach_mv, triton_foreach_norm, triton_foreach_sum
+from .triton import (triton_foreach_bmm, triton_foreach_index_put_, triton_foreach_mv,
+                     triton_foreach_norm, triton_foreach_sum)
 
 def foreach_scale_update(
     params: list[Tensor] | tuple[Tensor, ...],
@@ -235,7 +235,10 @@ def apply_foreach_spectral_riemannian_oft(
         device, dtype = g_params[0].device, g_params[0].dtype
         g_n = len(indices)
 
-        # Construct skew-symmetric G matrices
+        # Construct skew-symmetric G matrices: allocate (alloc only), zero
+        # the scatter bases in one batched _foreach_zero_ launch, scatter
+        # with one grouped Triton kernel (batch sizes vary), then
+        # skew-symmetrize in one batched _foreach_sub.
         G_list = []
         update_flat_list = []
         orig_shapes = []
@@ -243,12 +246,10 @@ def apply_foreach_spectral_riemannian_oft(
             orig_shapes.append(p.shape)
             upd_flat = upd.view(-1, n_el)
             update_flat_list.append(upd_flat)
-            batch_size = upd_flat.shape[0]
-            rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, batch_size, device)
-            G = torch.zeros(batch_size, block_size, block_size, device=device, dtype=dtype)
-            G.index_put_((batch_idx, rows, cols), upd_flat)
-            G = G - G.transpose(-2, -1)
-            G_list.append(G)
+            G_list.append(torch.empty(upd_flat.shape[0], block_size, block_size, device=device, dtype=dtype))
+        torch._foreach_zero_(G_list)
+        triton_foreach_index_put_(G_list, update_flat_list, block_size)
+        G_list = list(torch._foreach_sub(G_list, [g.transpose(-2, -1) for g in G_list]))
 
         # Index into u/v states for this group only
         g_u_state = [u_state[i] for i in indices]

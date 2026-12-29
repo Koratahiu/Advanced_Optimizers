@@ -34,6 +34,7 @@ from adv_optm.util.foreach.triton import (
     triton_foreach_mean,
     triton_foreach_mv,
     triton_foreach_norm,
+    triton_foreach_index_put_,
     triton_foreach_ns_prep,
     triton_foreach_prodsum,
     triton_foreach_sr_apply_,
@@ -338,6 +339,28 @@ def test_oft_sinkhorn_finite_and_skew():
     # second call (cached config) must produce the same result from the same input
     out2 = oft_sinkhorn_single(upd.clone(), block_size=block_size, rows=rows, cols=cols)
     assert torch.allclose(out, out2, rtol=1e-5, atol=1e-5)
+
+
+def test_index_put_grouped_vs_torch():
+    """Grouped index_put_: bitwise vs torch's per-tensor index_put_ over
+    heterogeneous batch sizes and all supported dtypes."""
+    from adv_optm.util import scaled_optm
+    for dtype in DTYPES:
+        for block_size in (2, 4, 8, 16, 32):
+            n_el = block_size * (block_size - 1) // 2
+            batches = [1, 2, 3, 7, 4]
+            srcs = [torch.randn(b, n_el, device="cuda", dtype=dtype) for b in batches]
+            ref = []
+            for s in srcs:
+                rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(
+                    block_size, s.shape[0], s.device)
+                g = torch.zeros(s.shape[0], block_size, block_size, device=s.device, dtype=dtype)
+                g.index_put_((batch_idx, rows, cols), s)
+                ref.append(g)
+            dsts = [torch.empty(b, block_size, block_size, device="cuda", dtype=dtype) for b in batches]
+            torch._foreach_zero_(dsts)
+            triton_foreach_index_put_(dsts, srcs, block_size)
+            assert all(torch.equal(a, b) for a, b in zip(ref, dsts)), (dtype, block_size)
 
 
 def test_gemm_autotune_cache_keyed_by_shape():

@@ -13,6 +13,7 @@ from .triton import (
     triton_foreach_sum,
     oft_sinkhorn_single,
     oft_sinkhorn_supported,
+    triton_foreach_index_put_,
 )
 
 # foreach version of adv_optm\util\sinkhorn.py
@@ -188,7 +189,8 @@ def _foreach_ortho_project_matrix(
     else:
         dims = list(dim)
 
-    target_norm = [torch.full_like(g_i[:, :1], scale_factors[i]) for i, g_i in enumerate(grads)]
+    target_norm = torch._foreach_zero_([torch.empty_like(g_i[:, :1]) for g_i in grads])
+    torch._foreach_add_(target_norm, scale_factors)
     # Per-tensor norm lower bound (mirrors ortho_normed, which derives it from
     # each tensor's own shape — a shared bound is wrong for mixed shapes).
     norm_lbs = [1 / math.sqrt(g_i.shape[dims[i]]) for i, g_i in enumerate(grads)]
@@ -329,23 +331,21 @@ def _build_oft_blocks(
     per-block squared Frobenius norms q_norm_sq (batch, 1). Shared by the
     plain and spectral OFT Sinkhorn paths.
     """
-    Gs: list[Tensor] = []
-    for u in updates:
-        rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)
-        G = torch.zeros(u.shape[0], block_size, block_size, device=u.device, dtype=u.dtype)
-        G.index_put_((batch_idx, rows, cols), u)
-        Gs.append(G - G.mT)
+    # Allocate (alloc only), zero the scatter bases in one batched
+    # _foreach_zero_ launch, then scatter with one grouped Triton kernel
+    Gs = [torch.empty(u.shape[0], block_size, block_size, device=u.device, dtype=u.dtype) for u in updates]
+    torch._foreach_zero_(Gs)
+    triton_foreach_index_put_(Gs, updates, block_size)
+    Gs = list(torch._foreach_sub(Gs, [g.mT for g in Gs]))
 
     Qs: list[Tensor] | None = None
     q_norm_sq: list[Tensor] | None = None
     if has_ortho:
         assert params is not None
-        Qs = []
-        for i, p in enumerate(params):
-            rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, p.shape[0], p.device)
-            Q = torch.zeros_like(Gs[i])
-            Q.index_put_((batch_idx, rows, cols), p.view(p.shape[0], -1))
-            Qs.append(Q - Q.mT)
+        Qs = [torch.empty_like(g) for g in Gs]
+        torch._foreach_zero_(Qs)
+        triton_foreach_index_put_(Qs, [p.view(p.shape[0], -1) for p in params], block_size)
+        Qs = list(torch._foreach_sub(Qs, [q.mT for q in Qs]))
         # Fused sum-of-squares per block
         q_norm_sq = triton_foreach_prodsum(
             [t.view(t.shape[0], -1) for t in Qs], None, dim=1, keepdim=True)

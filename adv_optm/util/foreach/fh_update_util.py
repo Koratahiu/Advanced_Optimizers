@@ -17,7 +17,9 @@ def _foreach_get_fisher_wd_scaler(
         return None
 
     if atan2:
-        wd_scaler = [torch.ones_like(d) for d in denom]
+        # fills the placeholder buffers (atan2_ overwrites them in place).
+        wd_scaler = torch._foreach_zero_([torch.empty_like(d) for d in denom])
+        torch._foreach_add_(wd_scaler, 1.0)
         triton_foreach_atan2_(wd_scaler, denom)
         torch._foreach_mul_(wd_scaler, 4.0 / math.pi)
         return wd_scaler
