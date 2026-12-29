@@ -15,6 +15,7 @@ __all__ = ["triton_foreach_ns_prep"]
 
 @triton.autotune(
     _elem_configs(), key=["G", "IN_DTYPE"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _ns_prep_kernel(

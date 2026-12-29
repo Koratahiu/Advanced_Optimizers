@@ -19,6 +19,7 @@ __all__ = ["triton_vector_prodsum", "triton_foreach_prodsum"]
 @triton.autotune(
     _row_configs(), key=["dim_size", "ACC", "HAS_Y"],
     prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _prodsum_row_kernel(
@@ -51,6 +52,7 @@ def _prodsum_row_kernel(
 @triton.autotune(
     _col_configs(), key=["dim_size", "inner_size", "ACC", "HAS_Y"],
     prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _prodsum_col_kernel(
@@ -86,6 +88,7 @@ def _prodsum_col_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "ACC", "HAS_Y"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _prodsum_row_grouped_kernel(
@@ -138,6 +141,7 @@ def _prodsum_row_grouped_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "ACC", "HAS_Y"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _prodsum_col_grouped_kernel(

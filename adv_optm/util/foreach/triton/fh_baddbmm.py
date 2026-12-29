@@ -37,6 +37,7 @@ _ab_table_cache: OrderedDict = OrderedDict()
 @triton.autotune(
     _gemm_configs(), key=["M", "N", "K"],
     prune_configs_by={"early_config_prune": _prune_gemm}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _baddbmm_gemm_kernel(
@@ -105,6 +106,7 @@ def _baddbmm_gemm_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _baddbmm_grouped_gemm_kernel(

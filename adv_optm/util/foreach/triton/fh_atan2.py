@@ -38,6 +38,7 @@ _ATAN2_FUSED_STATE = _RestoreState()
     [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
      for b in (256, 512, 1024, 2048, 4096) for w in (2, 4, 8) for s in (1, 2)],
     key=["numel", "CDTYPE"], restore_value=["x_ptr"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _atan2_kernel(
@@ -64,6 +65,7 @@ def _atan2_kernel(
     key=["numel", "DTYPE", "CDTYPE"],
     pre_hook=_ATAN2_FUSED_STATE.pre, post_hook=_ATAN2_FUSED_STATE.post,
     do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _atan2_fused_kernel(

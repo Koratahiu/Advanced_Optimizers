@@ -35,6 +35,7 @@ def _torch_acc_dtype(in_dtype: torch.dtype, out_dtype: torch.dtype) -> torch.dty
 @triton.autotune(
     _row_configs(), key=["dim_size", "ACC", "SQUARE"],
     prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mean_row_kernel(
@@ -65,6 +66,7 @@ def _mean_row_kernel(
 @triton.autotune(
     _col_configs(), key=["dim_size", "inner_size", "ACC", "SQUARE"],
     prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mean_col_kernel(
@@ -99,6 +101,7 @@ def _mean_col_kernel(
     [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
      for b in (256, 512, 1024, 2048, 4096) for w in (4, 8) for s in (1, 2)],
     key=["split_max", "chunk", "DTYPE", "ACC"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mean_full_fused_kernel(
@@ -134,6 +137,7 @@ def _mean_full_fused_kernel(
     [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
      for b in (32, 64, 128, 256, 512, 1024) for w in (1, 2, 4) for s in (1, 2)],
     key=["split_max", "ACC"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mean_full_final_fused_kernel(
@@ -159,6 +163,7 @@ def _mean_full_final_fused_kernel(
 @triton.autotune(
     _grouped_configs(), key=["G", "DTYPE", "OUT_DTYPE", "ACC", "SQUARE"],
     do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mean_row_grouped_kernel(
@@ -210,6 +215,7 @@ def _mean_row_grouped_kernel(
 @triton.autotune(
     _grouped_configs(), key=["G", "DTYPE", "OUT_DTYPE", "ACC", "SQUARE"],
     do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mean_col_grouped_kernel(

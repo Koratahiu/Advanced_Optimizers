@@ -20,6 +20,7 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64
 @triton.autotune(
     _warps_configs(), key=["n_el", "block_size", "HAS_ORTHO"],
     restore_value=["upd_ptr"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _oft_sinkhorn_kernel(
@@ -99,6 +100,7 @@ def _oft_sinkhorn_kernel(
 @triton.autotune(
     _warps_configs(), key=["numel", "batch"],
     restore_value=["upd_ptr"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _global_scale_kernel(

@@ -4,15 +4,33 @@ Shared ``@triton.autotune`` config sets / prune helpers / in-place restore hooks
 (see ``fh_autotune`` usage in every kernel module). Autotune picks BLOCK,
 num_warps and num_stages per (shape, dtype, constexpr) key on the first call;
 cached configs then make later calls launch-bound only. Configs are pruned
-with ``early_config_prune`` so oversized tiles are never benchmarked."""
+with ``early_config_prune`` so oversized tiles are never benchmarked.
+
+All decorators pass ``cache_results=True`` so best configs persist to the
+Triton disk cache (``TRITON_CACHE_DIR``) across processes. Stock Triton 3.9
+crashes writing the cache when the tuning key holds a ``tl.dtype`` object
+(e.g. ``ACC``/``DTYPE`` constexprs): its ``json.dumps({"key": tuning_key})``
+raises ``TypeError: Object of type dtype is not JSON serializable``. The
+patched ``check_disk_cache`` below stringifies the key -- the stored ``key``
+field is informational only (lookup uses the in-memory tuple) -- so every
+kernel reuses cached timings on future runs."""
 
 from __future__ import annotations
 
+import builtins
+import hashlib
+import json
 from collections import OrderedDict
 
 import torch
 import triton
 import triton.language as tl
+from triton.compiler.compiler import make_backend
+from triton.runtime.autotuner import (
+    Autotuner, get_cache_invalidating_env_vars, triton_key,
+)
+from triton.runtime.cache import get_cache_manager
+from triton.runtime.driver import driver
 
 def _acc_dtype(dtype: torch.dtype):
     """Accumulation dtype: fp64 for fp64 inputs, fp32 otherwise (matches torch CUDA)."""
@@ -43,6 +61,59 @@ def num_sms(device) -> int:
 # the per-call H2D copy disappears in steady-state loops.
 _META_TABLE_CACHE: OrderedDict = OrderedDict()
 _META_TABLE_CACHE_MAX = 64
+
+
+# ---------------------------------------------------------------------------
+# Disk-cache patch: stock Triton's check_disk_cache json.dumps()s the tuning
+# key verbatim, which crashes on tl.dtype key entries (ACC/DTYPE constexprs).
+# Stringify the key for the JSON payload only; the lookup key stays the tuple.
+# ---------------------------------------------------------------------------
+def _check_disk_cache(self, tuning_key, configs, bench_fn):
+    # We can't serialize prehooks, so just give up and run the benchmarks.
+    if not tuning_key or any(cfg.pre_hook for cfg in configs):
+        bench_fn()
+        return False
+
+    fn = self.fn
+    while not hasattr(fn, "cache_key"):
+        fn = fn.fn
+
+    env_vars = get_cache_invalidating_env_vars()
+    cache_key = [
+        triton_key(),
+        make_backend(driver.active.get_current_target()).hash(),
+        fn.cache_key,
+        str(sorted(env_vars.items())),
+        str(tuning_key),
+    ] + [str(c) for c in configs]
+    cache_key = hashlib.sha256("-".join(cache_key).encode("utf-8")).hexdigest()
+    cache = get_cache_manager(cache_key)
+    file_name = f"{fn.__name__[:150]}.autotune.json"
+    path = cache.get_file(file_name)
+    if path:
+        with open(path, "r") as cached_configs:
+            timings = json.load(cached_configs)["configs_timings"]
+            timings = {triton.Config(**config): timing for config, timing in timings}
+            self.cache[tuning_key] = builtins.min(timings, key=timings.get)
+            self.configs_timings = timings
+        return True
+
+    bench_fn()
+    cache.put(
+        json.dumps({
+            "key": [str(k) for k in tuning_key],
+            "configs_timings": [
+                (config.__dict__, timings)
+                for config, timings in self.configs_timings.items()
+                if not config.pre_hook
+            ],
+        }), file_name, binary=False)
+    return False
+
+
+if getattr(Autotuner, "_adv_optm_patched", False) is not True:
+    Autotuner.check_disk_cache = _check_disk_cache
+    Autotuner._adv_optm_patched = True
 
 
 # ---------------------------------------------------------------------------

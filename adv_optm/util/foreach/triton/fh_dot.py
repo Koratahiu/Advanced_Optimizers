@@ -21,6 +21,7 @@ _DOT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 @triton.autotune(
     _dot_configs(), key=["n", "ACC"],
     prune_configs_by={"early_config_prune": _prune_dot}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _dot_kernel(
@@ -47,6 +48,7 @@ def _dot_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "ACC"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _dot_grouped_kernel(

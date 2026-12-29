@@ -22,6 +22,7 @@ _ADAM_SCALE_STATE = _RestoreState()
     _elem_configs(), key=["G", "DTYPE", "CDTYPE", "USE_ATAN2"],
     pre_hook=_ADAM_SCALE_STATE.pre, post_hook=_ADAM_SCALE_STATE.post,
     do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _adam_scale_grouped_kernel(

@@ -27,6 +27,7 @@ _TL_DTYPE = {
 @triton.autotune(
     _row_configs(), key=["dim_size", "IS_INF"], prune_configs_by={"early_config_prune": _prune_row},
     do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_row_kernel(
@@ -57,6 +58,7 @@ def _vec_norm_row_kernel(
 @triton.autotune(
     _col_configs(), key=["dim_size", "inner_size", "IS_INF"],
     prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_col_kernel(
@@ -88,6 +90,7 @@ def _vec_norm_col_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_row_grouped_kernel(
@@ -136,6 +139,7 @@ def _vec_norm_row_grouped_kernel(
 @triton.autotune(
     _row_configs(), key=["dim_size", "split", "IS_INF"],
     prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_row_split_kernel(
@@ -174,6 +178,7 @@ def _vec_norm_row_split_kernel(
     [triton.Config({"BLOCK_S": b}, num_warps=w, num_stages=s)
      for b in (32, 64, 128, 256, 512, 1024) for w in (1, 2, 4) for s in (1, 2)],
     key=["split", "IS_INF"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_row_split_finish_kernel(
@@ -196,6 +201,7 @@ def _vec_norm_row_split_finish_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_row_split_grouped_kernel(
@@ -250,6 +256,7 @@ def _vec_norm_row_split_grouped_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_row_split_finish_grouped_kernel(
@@ -291,6 +298,7 @@ def _vec_norm_row_split_finish_grouped_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _vec_norm_col_grouped_kernel(

@@ -29,6 +29,7 @@ _MV_TL_DTYPES = {
 @triton.autotune(
     _gemv_configs(), key=["M", "K"],
     prune_configs_by={"early_config_prune": _prune_gemv}, do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mv_kernel(
@@ -62,6 +63,7 @@ def _mv_kernel(
 
 @triton.autotune(
     _grouped_configs(), key=["G"], do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _mv_grouped_kernel(

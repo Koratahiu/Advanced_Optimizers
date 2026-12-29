@@ -21,6 +21,7 @@ _SR_APPLY_STATE = _RestoreState()
     _elem_configs(), key=["G", "DTYPE", "XDTYPE", "MODE", "HAS_TARGET"],
     pre_hook=_SR_APPLY_STATE.pre, post_hook=_SR_APPLY_STATE.post,
     do_bench=_autotune_do_bench,
+    cache_results=True,
 )
 @triton.jit
 def _sr_apply_grouped_kernel(
