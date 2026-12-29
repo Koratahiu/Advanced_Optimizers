@@ -4,6 +4,32 @@ import math
 from .. import param_update
 from .triton import triton_foreach_atan2_, triton_foreach_norm
 
+
+def _get_random_noise_for_sso_raw(source: torch.Tensor) -> torch.Tensor:
+    """Raw U[0, 1) draw for Stochastic Sign, without the *2 - 1 transform.
+    Draws must stay per-tensor (generator order is parity-critical); the
+    transform is applied batched via ``_scale_sso_noise``."""
+    device = source.device
+    if device not in param_update._generators:
+        param_update.set_seed(device)
+    generator = param_update._generators[device]
+    return torch.rand(
+        source.shape,
+        device=source.device,
+        dtype=source.dtype,
+        generator=generator,
+    )
+
+
+def _scale_sso_noise(noises: list) -> None:
+    """Apply the U[0, 1) -> U[-1, 1) transform to a list of raw SSO noises
+    (None entries untouched) with two batched foreach launches instead of
+    one ``mul_`` + ``sub_`` per tensor."""
+    keep = [n for n in noises if n is not None]
+    if keep:
+        torch._foreach_mul_(keep, 2)
+        torch._foreach_sub_(keep, 1)
+
 def apply_stochastic_sign_(
         update: list[torch.Tensor],
         noise: list[torch.Tensor] | None,
@@ -26,7 +52,10 @@ def apply_stochastic_sign_(
     torch._foreach_div_(update, R_col)
 
     if noise is None:
-        noise = [param_update._get_random_noise_for_sso(u) for u in update]
+        # Draw raw U[0, 1) per tensor (generator order preserved), then
+        # apply the *2 - 1 transform batched via foreach ops.
+        noise = [_get_random_noise_for_sso_raw(u) for u in update]
+        _scale_sso_noise(noise)
 
     # Final stochastic step: sign(v + U[-1, 1])
     torch._foreach_add_(update, noise)

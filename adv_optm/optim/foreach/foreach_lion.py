@@ -9,7 +9,11 @@ from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
-from ...util.foreach.fh_signed_util import apply_stochastic_sign_ as _foreach_apply_stochastic_sign_
+from ...util.foreach.fh_signed_util import (
+    _get_random_noise_for_sso_raw,
+    _scale_sso_noise,
+    apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
+)
 
 
 def _resolve_kappas(params: list[torch.Tensor], group: dict) -> list[float]:
@@ -126,7 +130,9 @@ def foreach_step(self, group: dict) -> None:
         for p in params:
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if sso and not is_vector:
-                sso_upd.append(param_update._get_random_noise_for_sso(p))
+                # Raw U[0, 1) draw here (generator order interleaved with SR
+                # draws); the *2 - 1 transform is applied batched below.
+                sso_upd.append(_get_random_noise_for_sso_raw(p))
             else:
                 sso_upd.append(None)
             sr_noise.append(
@@ -134,6 +140,9 @@ def foreach_step(self, group: dict) -> None:
                 if (self.stochastic_rounding and p.dtype == torch.bfloat16)
                 else None
             )
+
+    if sso:
+        _scale_sso_noise(sso_upd)
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
                   group['lr'], sr_noise, sso_upd)

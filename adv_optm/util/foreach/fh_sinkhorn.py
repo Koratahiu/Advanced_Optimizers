@@ -156,7 +156,11 @@ def _foreach_sinkhorn_matrix(
         # First normalization step (per-tensor dim)
         norm1 = _foreach_norm_by_dims(g, dims)
         torch._foreach_clamp_min_(norm1, norm_lb_dims)
-        torch._foreach_mul_(g, [scale_firsts[j] / norm1[j] for j in range(n)])
+        # Batched reciprocal chain (bitwise vs per-tensor `scale / norm`):
+        # reciprocal then multiply by the python-float scale list.
+        torch._foreach_reciprocal_(norm1)
+        torch._foreach_mul_(norm1, scale_firsts)
+        torch._foreach_mul_(g, norm1)
 
         if ortho_project and w[0] is not None:
             g = _foreach_ortho_project_matrix(g, w, p_norm_sq_dim, dims, scale_firsts)
@@ -164,7 +168,9 @@ def _foreach_sinkhorn_matrix(
         # Second normalization step (1 - per-tensor dim)
         norm2 = _foreach_norm_by_dims(g, adims)
         torch._foreach_clamp_min_(norm2, norm_lb_adims)
-        torch._foreach_mul_(g, [scale_seconds[j] / norm2[j] for j in range(n)])
+        torch._foreach_reciprocal_(norm2)
+        torch._foreach_mul_(norm2, scale_seconds)
+        torch._foreach_mul_(g, norm2)
 
         if ortho_project and w[0] is not None:
             g = _foreach_ortho_project_matrix(g, w, p_norm_sq_adim, adims, scale_seconds)

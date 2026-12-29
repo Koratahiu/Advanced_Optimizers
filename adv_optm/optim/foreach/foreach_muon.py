@@ -11,7 +11,6 @@ import math
 import torch
 
 from ...util import param_update
-from ...util.Muon_util import approx_mars
 from ...util.scaled_optm import scale_eps
 from ...util.state_util import get_state
 from ...util.foreach.fh_cast_util import _foreach_cast_to, _foreach_upcast_grads_for_precision
@@ -116,8 +115,16 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
     grads = _foreach_upcast_grads_for_precision(grads, group)
 
     if group.get('approx_mars', False):
-        for i in range(len(params)):
-            grads[i] = approx_mars(grads[i], states[i]['last_grad'], group['mars_gamma'], beta1)
+        # Batched MARS-M: correction = (g - last) * factor + g, then
+        # last.copy_(g) -- one _foreach_* launch per op instead of 4 per tensor.
+        # (correction is a fresh tensor, so copying last after it is safe.)
+        mars_factor = group['mars_gamma'] * beta1 / (1.0 - beta1)
+        last_grads = [states[i]['last_grad'] for i in range(len(params))]
+        corrections = torch._foreach_sub(grads, last_grads)
+        torch._foreach_mul_(corrections, mars_factor)
+        torch._foreach_add_(corrections, grads)
+        torch._foreach_copy_(last_grads, grads)
+        grads = corrections
 
     grads = _foreach_orthogonalize_gradient(params, grads, group.get('orthogonal_gradient', 'disabled'))
 

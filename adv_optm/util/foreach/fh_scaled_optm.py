@@ -91,12 +91,10 @@ def foreach_max_abs_normalization(update: list[Tensor] | tuple[Tensor, ...], lr:
     # ord=float('inf') computes the maximum absolute value
     norm = torch._foreach_norm(update, float('inf'))
     torch._foreach_clamp_min_(norm, 1e-12)
-    lr_list = lr if isinstance(lr, (list, tuple)) else None
-    if lr_list is not None:
-        scales = [l / nm for l, nm in zip(lr_list, norm)]
-    else:
-        scales = [lr / nm for nm in norm]
-    torch._foreach_mul_(update, scales)
+    # Batched reciprocal chain
+    torch._foreach_reciprocal_(norm)
+    torch._foreach_mul_(norm, lr)
+    torch._foreach_mul_(update, norm)
     return update
 
 def _foreach_collect_spectral_vars(

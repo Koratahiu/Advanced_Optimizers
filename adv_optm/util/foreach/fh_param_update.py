@@ -235,6 +235,22 @@ def _apply_weight_decay(
             del decay_target
 
 
+def _multiply_vals_by_scalers(vals: list, scalers) -> list:
+    """Multiply a list of float|None by per-tensor scalers in one batched
+    ``torch._foreach_mul`` launch. None entries stay None; inputs are not
+    mutated."""
+    keep = [i for i, v in enumerate(vals) if v is not None]
+    out = [None] * len(vals)
+    if keep:
+        if isinstance(scalers, (list, tuple)):
+            sub = torch._foreach_mul([scalers[i] for i in keep], [vals[i] for i in keep])
+        else:
+            sub = torch._foreach_mul([scalers] * len(keep), [vals[i] for i in keep])
+        for j, i in enumerate(keep):
+            out[i] = sub[j]
+    return out
+
+
 def foreach_apply_parameter_update(
     self,
     params: list[torch.Tensor] | tuple[Tensor, ...],
@@ -286,23 +302,23 @@ def foreach_apply_parameter_update(
         if isinstance(wd_scaler, (list, tuple)):
             if scaled_wd is not None:
                 if isinstance(scaled_wd, (list, tuple)):
-                    scaled_wd = [s * sc if s is not None else None for s, sc in zip(scaled_wd, wd_scaler)]
+                    scaled_wd = _multiply_vals_by_scalers(scaled_wd, wd_scaler)
                 else:
                     scaled_wd = torch._foreach_mul_(wd_scaler, scaled_wd)
             if scaled_cwd is not None:
                 if isinstance(scaled_cwd, (list, tuple)):
-                    scaled_cwd = [s * sc if s is not None else None for s, sc in zip(scaled_cwd, wd_scaler)]
+                    scaled_cwd = _multiply_vals_by_scalers(scaled_cwd, wd_scaler)
                 else:
                     scaled_cwd = torch._foreach_mul_(wd_scaler, scaled_cwd)
         else:
             if scaled_wd is not None:
                 if isinstance(scaled_wd, (list, tuple)):
-                    scaled_wd = [s * wd_scaler if s is not None else None for s in scaled_wd]
+                    scaled_wd = _multiply_vals_by_scalers(scaled_wd, wd_scaler)
                 else:
                     scaled_wd = scaled_wd * wd_scaler
             if scaled_cwd is not None:
                 if isinstance(scaled_cwd, (list, tuple)):
-                    scaled_cwd = [s * wd_scaler if s is not None else None for s in scaled_cwd]
+                    scaled_cwd = _multiply_vals_by_scalers(scaled_cwd, wd_scaler)
                 else:
                     scaled_cwd = scaled_cwd * wd_scaler
 
