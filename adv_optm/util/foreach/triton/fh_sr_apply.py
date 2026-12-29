@@ -3,6 +3,16 @@ wd/cwd targets, anchor dequant) + update + stochastic rounding in one
 grouped launch, no fp32 upcast temps. Bitwise vs the split-foreach path
 (_apply_weight_decay on fp32 upcasts + _foreach_stochastic_round_).
 
+Noise is either pre-drawn int32 tensors (``noise``) or generated
+in-kernel from the torch CUDA generator's philox state (``seed`` +
+per-tensor ``counters``), replicating torch's grid-stride philox
+kernel (DistributionTemplates.h): with stride = 256 * grid.x
+(grid.x = min(ceil(numel/256), SMs * max_threads_per_mp // 256)),
+element i of tensor j is
+``philox(seed, counter=counters[j] + i // (stride*4),
+subsequence=i % stride)[(i // stride) % 4] & 0xFFFF``, so no
+int32 noise tensors (2x bf16 param bytes) need materializing.
+
 Wd/cwd op forms (from the FULL list, like the old _pick_wd_form):
 mode 1: uniform floats -> alpha form (tl.math.fma, bitwise ==
 torch._foreach_add_(alpha=-w)); mode 2: non-uniform floats / 0-dim
@@ -33,16 +43,17 @@ _SR_APPLY_STATE = _RestoreState()
 
 @triton.autotune(
     _elem_configs(), key=["G", "DTYPE", "W_MODE", "C_MODE", "CAUTIOUS",
-                          "HAS_X", "HAS_CX", "HAS_ANCHOR"],
+                          "HAS_X", "HAS_CX", "HAS_ANCHOR", "HAS_NOISE"],
     pre_hook=_SR_APPLY_STATE.pre, post_hook=_SR_APPLY_STATE.post,
     do_bench=_autotune_do_bench,
     cache_results=True,
 )
 @triton.jit
 def _sr_apply_grouped_kernel(
-    t_table, u_table, n_table, meta,
+    t_table, u_table, n_table, ctr_table, stride_table, meta,
     w_table, we_table, x_table,
     cw_table, cwe_table, cx_table, a_table,
+    SEED,
     G,
     NUM_SM: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -53,6 +64,7 @@ def _sr_apply_grouped_kernel(
     HAS_X: tl.constexpr,    # standard decay target from x_table (else = p)
     HAS_CX: tl.constexpr,   # centered decay target from cx_table (else p - anchor)
     HAS_ANCHOR: tl.constexpr,
+    HAS_NOISE: tl.constexpr,  # pre-drawn noise table (else in-kernel philox draw)
     XDTYPE: tl.constexpr,
     CXDTYPE: tl.constexpr,
     ADTYPE: tl.constexpr,
@@ -69,7 +81,6 @@ def _sr_apply_grouped_kernel(
         while tile_idx >= last_end and tile_idx < last_end + num_tiles:
             t_ptr = tl.load(t_table + g).to(tl.pointer_type(tl.bfloat16))
             u_ptr = tl.load(u_table + g).to(tl.pointer_type(DTYPE))
-            n_ptr = tl.load(n_table + g).to(tl.pointer_type(tl.int32))
 
             # int64 pointer-offset product (meta stays int32 -- see fh_grouped)
             off = (tile_idx - last_end).to(tl.int64) * BLOCK
@@ -136,13 +147,50 @@ def _sr_apply_grouped_kernel(
             # update: t - u == _foreach_add_(alpha=-1) bitwise in fp32
             t = t - u
             bits = t.to(tl.int32, bitcast=True)
-            noise = tl.load(n_ptr + offs, mask=m, other=0)
+            if HAS_NOISE:
+                n_ptr = tl.load(n_table + g).to(tl.pointer_type(tl.int32))
+                noise = tl.load(n_ptr + offs, mask=m, other=0)
+            else:
+                # torch.randint(0, 65536, generator=...) philox draw
+                # (grid-stride, unroll 4; see module docstring):
+                # counter = base + i // (stride*4), subsequence = i % stride,
+                # lane = (i // stride) % 4. Base counter = generator
+                # offset // 4 (see fh_param_update).
+                stride = tl.load(stride_table + g).to(tl.int32)
+                ctr = tl.load(ctr_table + g).to(tl.int32) + (offs // (stride * 4)).to(tl.int32)
+                r0, r1, r2, r3 = tl.philox(
+                    SEED, ctr + tl.zeros((BLOCK,), tl.int32),
+                    tl.zeros((BLOCK,), tl.int32), (offs % stride).to(tl.int32),
+                    tl.zeros((BLOCK,), tl.int32),
+                )
+                lane = ((offs // stride) % 4).to(tl.int32)
+                noise = tl.where(
+                    lane == 0, r0,
+                    tl.where(lane == 1, r1, tl.where(lane == 2, r2, r3)),
+                )
+                noise = (noise & 0xFFFF).to(tl.int32)
             res = (noise + bits) & (-65536)  # mask off the low 16 mantissa bits
             out = res.to(tl.float32, bitcast=True).to(tl.bfloat16)
             tl.store(t_ptr + offs, out, mask=m)
 
             tile_idx += NUM_SM
         last_end += num_tiles
+
+
+_DEVICE_PROPS: dict = {}
+
+
+def _philox_stride(numel: int, device: torch.device) -> int:
+    """Grid-stride of torch's philox distribution kernel for a draw of
+    ``numel`` elements (DistributionTemplates.h ``calc_execution_policy``):
+    block_size 256, grid capped at SMs * (max_threads_per_mp // 256)."""
+    props = _DEVICE_PROPS.get(device)
+    if props is None:
+        props = torch.cuda.get_device_properties(device)
+        _DEVICE_PROPS[device] = props
+    grid = min((numel + 255) // 256,
+               props.multi_processor_count * (props.max_threads_per_multi_processor // 256))
+    return 256 * grid
 
 
 def _build_scalar_table(vals: list, device: torch.device) -> torch.Tensor:
@@ -181,16 +229,23 @@ def _wd_mode(vals: list) -> int:
 def triton_foreach_sr_apply_(
     targets: list[torch.Tensor],
     sources: list[torch.Tensor],
-    noise: list[torch.Tensor],
+    noise: list[torch.Tensor] | None = None,
     wd: list | None = None,
     decay_targets: list | None = None,
     cwd: list | None = None,
     cwd_targets: list | None = None,
     anchors: list | None = None,
     cautious: bool = False,
+    seed: list[int] | None = None,
+    counters: list[int] | None = None,
 ) -> None:
     """Full fused bf16 SR apply (see module docstring).
 
+    Noise: either pre-drawn int32 CUDA contiguous ``noise`` tensors
+    (shape == target shape), or in-kernel philox draws from
+    ``seed`` (per-tensor seed list) + ``counters`` (per-tensor philox
+    counter, i.e. the generator offset // 4 at that param's draw).
+    Exactly one of the two modes must be given.
     wd/cwd: float, 0-dim fp32 CUDA tensor, or full-shape fp32 CUDA
     contiguous tensor (numel == target numel); None entries skip decay.
     decay_targets / cwd_targets: bf16/fp32 CUDA contiguous or None
@@ -200,6 +255,14 @@ def triton_foreach_sr_apply_(
     if not targets:
         return
     n = len(targets)
+    has_noise = noise is not None
+    assert has_noise != (seed is not None and counters is not None), (
+        "triton_foreach_sr_apply_: give either noise or seed+counters"
+    )
+    if not has_noise:
+        assert len(seed) == n and len(counters) == n, (
+            "triton_foreach_sr_apply_: seed/counters must align with targets"
+        )
 
     def _check_vals(vals, name):
         if vals is None:
@@ -270,19 +333,21 @@ def triton_foreach_sr_apply_(
         return None  # cwd without target/anchor: skipped (mirrors _apply_weight_decay)
 
     buckets: dict = {}
-    for j, (t, u, nz) in enumerate(zip(targets, sources, noise)):
+    for j, (t, u) in enumerate(zip(targets, sources)):
         assert t.is_cuda and t.is_contiguous() and t.dtype == torch.bfloat16, (
             "triton_foreach_sr_apply_: targets must be bf16 CUDA contiguous"
         )
         assert u.is_cuda and u.is_contiguous() and u.dtype in (torch.bfloat16, torch.float32), (
             "triton_foreach_sr_apply_: sources must be bf16/fp32 CUDA contiguous"
         )
-        assert nz.is_cuda and nz.is_contiguous() and nz.dtype == torch.int32, (
-            "triton_foreach_sr_apply_: noise must be int32 CUDA contiguous"
-        )
-        assert nz.numel() == t.numel(), (
-            "triton_foreach_sr_apply_: noise shape must match target shape"
-        )
+        if has_noise:
+            nz = noise[j]
+            assert nz.is_cuda and nz.is_contiguous() and nz.dtype == torch.int32, (
+                "triton_foreach_sr_apply_: noise must be int32 CUDA contiguous"
+            )
+            assert nz.numel() == t.numel(), (
+                "triton_foreach_sr_apply_: noise shape must match target shape"
+            )
         cx = _cxkey(j)
         buckets.setdefault(
             (t.device, u.dtype, _present(wd, j), _present(cwd, j),
@@ -307,7 +372,19 @@ def triton_foreach_sr_apply_(
         meta = _get_meta_table([[targets[j].numel()] for j in members], device)
         t_table = _get_x_table([targets[j].data_ptr() for j in members], device, torch.bfloat16)
         u_table = _get_x_table([sources[j].data_ptr() for j in members], device, dtype)
-        n_table = _get_x_table([noise[j].data_ptr() for j in members], device, torch.int32)
+        if has_noise:
+            n_table = _get_x_table([noise[j].data_ptr() for j in members], device, torch.int32)
+            ctr_table = meta  # dead branches
+            stride_table = meta
+        else:
+            n_table = meta  # dead branches
+            ctr_table = torch.tensor(
+                [counters[j] for j in members], dtype=torch.int32, device=device
+            )
+            stride_table = torch.tensor(
+                [_philox_stride(targets[j].numel(), device) for j in members],
+                dtype=torch.int32, device=device,
+            )
 
         def _scalar_table(vals, present):
             if not present or bm_mode(vals) not in (1, 2):
@@ -353,12 +430,14 @@ def triton_foreach_sr_apply_(
 
         _SR_APPLY_STATE.tensors = [targets[j] for j in members]
         _sr_apply_grouped_kernel[(num_sms(device),)](
-            t_table, u_table, n_table, meta,
+            t_table, u_table, n_table, ctr_table, stride_table, meta,
             w_table, we_table, x_table, cw_table, cwe_table, cx_table, a_table,
+            seed[members[0]] if not has_noise else 0,
             len(members),
             NUM_SM=num_sms(device), DTYPE=_TL_DTYPE[dtype],
             W_MODE=bm_w, C_MODE=bm_c, CAUTIOUS=cautious,
             HAS_X=has_x, HAS_CX=has_cx, HAS_ANCHOR=has_anchor,
+            HAS_NOISE=has_noise,
             XDTYPE=_TL_DTYPE[_xkey(members[0])] if has_x else _TL_DTYPE[torch.float32],
             CXDTYPE=_TL_DTYPE[cx[1]] if cx else _TL_DTYPE[torch.float32],
             ADTYPE=_TL_DTYPE[cx[1]] if cx else _TL_DTYPE[torch.float32],

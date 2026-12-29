@@ -355,9 +355,12 @@ def foreach_apply_parameter_update(
     # rounding into one grouped launch with no fp32 upcast temps. The
     # split-foreach path (fp32 upcasts + _apply_weight_decay +
     # _foreach_stochastic_round_) is the fallback when the kernel's
-    # contiguity/dtype requirements are not met. Noise is pre-drawn in
+    # contiguity/dtype requirements are not met. Noise is consumed in
     # sr_idx order to match copy_stochastic_'s per-param generator
-    # consumption.
+    # consumption: pre-drawn int32 tensors when random_int_tensors is
+    # given, else the kernel draws from the generator's philox state
+    # (seed + per-param counters extracted here) and no noise tensors
+    # (2x bf16 param bytes) are materialized.
     stochastic_rounding = getattr(self, 'stochastic_rounding', False)
     sr_idx = (
         [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
@@ -365,21 +368,54 @@ def foreach_apply_parameter_update(
     )
     if sr_idx and _sr_fused_eligible(params, update, sr_idx, scaled_wd,
                                      scaled_cwd, wd_target, cwd_target, anchors):
-        noise = [
-            random_int_tensors[i] if random_int_tensors is not None and random_int_tensors[i] is not None
-            else param_update._get_random_int_for_sr(params[i])
-            for i in sr_idx
-        ]
-        triton_foreach_sr_apply_(
-            [params[i] for i in sr_idx], [update[i] for i in sr_idx], noise,
-            wd=_to_list(scaled_wd, len(sr_idx)),
-            decay_targets=_to_list(wd_target, len(sr_idx)),
-            cwd=_to_list(scaled_cwd, len(sr_idx)),
-            cwd_targets=_to_list(cwd_target, len(sr_idx)),
-            anchors=_to_list(anchors, len(sr_idx)),
-            cautious=group.get('cautious_wd', False),
-        )
-        del noise
+        if random_int_tensors is not None:
+            noise = [
+                random_int_tensors[i] if random_int_tensors[i] is not None
+                else param_update._get_random_int_for_sr(params[i])
+                for i in sr_idx
+            ]
+            triton_foreach_sr_apply_(
+                [params[i] for i in sr_idx], [update[i] for i in sr_idx], noise,
+                wd=_to_list(scaled_wd, len(sr_idx)),
+                decay_targets=_to_list(wd_target, len(sr_idx)),
+                cwd=_to_list(scaled_cwd, len(sr_idx)),
+                cwd_targets=_to_list(cwd_target, len(sr_idx)),
+                anchors=_to_list(anchors, len(sr_idx)),
+                cautious=group.get('cautious_wd', False),
+            )
+            del noise
+        else:
+            # Extract (seed, philox counter) per device from the
+            # generator and advance it by the drawn numels: each
+            # torch.randint advances the philox counter by
+            # ((numel-1)//(stride*4) + 1) (host offset += 4x that;
+            # stride = the kernel's grid-stride, see fh_sr_apply).
+            from .triton.fh_sr_apply import _philox_stride
+            seeds: list[int] = [0] * len(sr_idx)
+            counters: list[int] = [0] * len(sr_idx)
+            by_device: dict = {}
+            for pos, i in enumerate(sr_idx):
+                by_device.setdefault(params[i].device, []).append(pos)
+            for device, positions in by_device.items():
+                gen = param_update.get_generator(device)
+                seed_t, offset_t, _ = gen.philox_state(0)
+                ctr = int(offset_t.item()) // 4
+                for pos in positions:
+                    seeds[pos] = int(seed_t.item())
+                    counters[pos] = ctr
+                    numel = params[sr_idx[pos]].numel()
+                    ctr += (numel - 1) // (_philox_stride(numel, device) * 4) + 1
+                gen.set_offset(4 * ctr)
+            triton_foreach_sr_apply_(
+                [params[i] for i in sr_idx], [update[i] for i in sr_idx],
+                wd=_to_list(scaled_wd, len(sr_idx)),
+                decay_targets=_to_list(wd_target, len(sr_idx)),
+                cwd=_to_list(scaled_cwd, len(sr_idx)),
+                cwd_targets=_to_list(cwd_target, len(sr_idx)),
+                anchors=_to_list(anchors, len(sr_idx)),
+                cautious=group.get('cautious_wd', False),
+                seed=seeds, counters=counters,
+            )
         # non-bf16 params take plain wd + update via _apply_weight_decay
         other_idx = [i for i in range(len(params)) if i not in sr_idx]
         if other_idx:

@@ -1194,6 +1194,46 @@ def test_sr_fused_kernel_bitwise():
           anchors=anchors, cautious=True)
 
 
+def test_sr_fused_rng_bitwise():
+    # In-kernel philox noise (seed + per-tensor counters) must match
+    # pre-drawn int32 noise BITWISE, including tensors larger than the
+    # philox grid-stride (256 * grid.x, grid capped at SMs * 6), and the
+    # generator must advance identically (counter increments of
+    # ((numel-1)//(stride*4) + 1) per draw, host offset 4x).
+    from adv_optm.util.foreach.triton import triton_foreach_sr_apply_
+    from adv_optm.util.foreach.triton.fh_sr_apply import _philox_stride
+
+    torch.manual_seed(0)
+    shapes = [(8, 16), (16,), (4, 4, 4), (1024, 1023), (1,)]
+    ps = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
+    us = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
+    wd = [0.037, 0.011, 0.029, 0.037, 0.011]
+    dev = ps[0].device
+
+    param_update.set_seed(dev)
+    nzs = [param_update._get_random_int_for_sr(p) for p in ps]
+    off_pre = param_update.get_generator(dev).get_offset()
+    out_pre = [p.clone() for p in ps]
+    triton_foreach_sr_apply_(out_pre, us, nzs, wd=wd)
+
+    param_update.set_seed(dev)
+    gen = param_update.get_generator(dev)
+    seed_t, offset_t, _ = gen.philox_state(0)
+    seeds, counters = [], []
+    ctr = int(offset_t.item()) // 4
+    for p in ps:
+        seeds.append(int(seed_t.item()))
+        counters.append(ctr)
+        ctr += (p.numel() - 1) // (_philox_stride(p.numel(), p.device) * 4) + 1
+    gen.set_offset(4 * ctr)
+    assert param_update.get_generator(dev).get_offset() == off_pre, \
+        "fused-RNG path advanced the generator differently"
+    out_rng = [p.clone() for p in ps]
+    triton_foreach_sr_apply_(out_rng, us, wd=wd, seed=seeds, counters=counters)
+    assert all(torch.equal(a, b) for a, b in zip(out_pre, out_rng)), \
+        "seed/counter SR apply diverges from pre-drawn noise"
+
+
 def test_foreach_stochastic_round_bitwise():
     # _foreach_stochastic_round_ must be BITWISE identical to the per-param
     # _copy_stochastic_core_: int32 views + _foreach_add_(noise) +
