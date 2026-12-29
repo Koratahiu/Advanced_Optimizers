@@ -8,9 +8,14 @@ import torch
 import triton
 import triton.language as tl
 
+from .fh_grouped import _autotune_do_bench, _elem_configs
+
 __all__ = ["triton_foreach_ns_prep"]
 
 
+@triton.autotune(
+    _elem_configs(), key=["G", "IN_DTYPE"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _ns_prep_kernel(
     x_table, out_table, meta, min_vals,
@@ -85,6 +90,5 @@ def triton_foreach_ns_prep(G_list: list[torch.Tensor], eps: float | None) -> lis
             x_table, out_table, meta, min_vals, len(gs),
             IN_DTYPE={torch.float16: tl.float16, torch.bfloat16: tl.bfloat16,
                       torch.float32: tl.float32, torch.float64: tl.float64}[dtype],
-            BLOCK=1024, num_warps=4,
         )
     return outs

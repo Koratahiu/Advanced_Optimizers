@@ -6,13 +6,20 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _acc_dtype, _get_meta_table, num_sms
+from .fh_grouped import (
+    _acc_dtype, _autotune_do_bench, _col_configs, _get_meta_table,
+    _grouped_configs, _prune_col, _prune_row, _row_configs, num_sms,
+)
 from .fh_norm import _TL_DTYPE, _get_x_table, _resolve_dim, _triton_ok
 
 __all__ = ["triton_vector_prodsum", "triton_foreach_prodsum"]
 
 
 
+@triton.autotune(
+    _row_configs(), key=["dim_size", "ACC", "HAS_Y"],
+    prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _prodsum_row_kernel(
     x_ptr, y_ptr, out_ptr,
@@ -41,10 +48,14 @@ def _prodsum_row_kernel(
     tl.store(out_ptr + row.to(tl.int64), r.to(out_ptr.dtype.element_ty))
 
 
+@triton.autotune(
+    _col_configs(), key=["dim_size", "inner_size", "ACC", "HAS_Y"],
+    prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _prodsum_col_kernel(
     x_ptr, y_ptr, out_ptr,
-    dim_size, inner_size,
+    dim_size, inner_size, outer,
     stride_outer, stride_dim,
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
@@ -73,6 +84,9 @@ def _prodsum_col_kernel(
              acc.to(out_ptr.dtype.element_ty), mask=mask_i)
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "ACC", "HAS_Y"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _prodsum_row_grouped_kernel(
     x_table, y_table, out_table, meta,
@@ -122,6 +136,9 @@ def _prodsum_row_grouped_kernel(
         last_end += num_tiles
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "ACC", "HAS_Y"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _prodsum_col_grouped_kernel(
     x_table, y_table, out_table, meta,
@@ -187,19 +204,15 @@ def _launch(x: torch.Tensor, y: torch.Tensor | None, d: int, dim_size: int,
     y_arg = y if y is not None else x
 
     if inner_size == 1:
-        BLOCK = min(1024, triton.next_power_of_2(dim_size))
-        num_warps = 8 if BLOCK >= 1024 else 4
         _prodsum_row_kernel[(outer,)](
-            x, y_arg, out, dim_size, dim_size,
-            BLOCK=BLOCK, ACC=acc, HAS_Y=y is not None, num_warps=num_warps,
+            x, y_arg, out, dim_size, dim_size, ACC=acc, HAS_Y=y is not None,
         )
     else:
-        BLOCK_I = min(1024, triton.next_power_of_2(inner_size))
-        num_warps = 8 if BLOCK_I >= 1024 else 4
-        _prodsum_col_kernel[(outer * triton.cdiv(inner_size, BLOCK_I),)](
-            x, y_arg, out, dim_size, inner_size,
-            dim_size * inner_size, inner_size,
-            BLOCK_I=BLOCK_I, ACC=acc, HAS_Y=y is not None, num_warps=num_warps,
+        _prodsum_col_kernel[
+            lambda META: (META["outer"] * triton.cdiv(META["inner_size"], META["BLOCK_I"]),)
+        ](
+            x, y_arg, out, dim_size, inner_size, outer,
+            dim_size * inner_size, inner_size, ACC=acc, HAS_Y=y is not None,
         )
     return out
 
@@ -247,7 +260,6 @@ def _grouped_prodsum(
             x_table, y_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype,
             BLOCK=BLOCK, ACC=acc, HAS_Y=has_y,
-            num_warps=8 if BLOCK >= 1024 else 4,
         )
 
     if col_members:
@@ -261,7 +273,6 @@ def _grouped_prodsum(
             x_table, y_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype,
             BLOCK_I=BLOCK_I, ACC=acc, HAS_Y=has_y,
-            num_warps=8 if BLOCK_I >= 1024 else 4,
         )
 
     return {i: (outs[i] if keepdim else outs[i].squeeze(r[1]))

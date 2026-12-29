@@ -6,7 +6,10 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _dim_out_shape, _get_meta_table, num_sms
+from .fh_grouped import (
+    _autotune_do_bench, _col_configs, _dim_out_shape, _get_meta_table,
+    _grouped_configs, _prune_col, _prune_row, _row_configs, num_sms,
+)
 from .fh_norm import _TL_DTYPE, _get_x_table, _resolve_dim, _triton_ok
 
 __all__ = ["triton_vector_mean", "triton_foreach_mean"]
@@ -29,6 +32,10 @@ def _torch_acc_dtype(in_dtype: torch.dtype, out_dtype: torch.dtype) -> torch.dty
 
 
 
+@triton.autotune(
+    _row_configs(), key=["dim_size", "ACC", "SQUARE"],
+    prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mean_row_kernel(
     x_ptr, out_ptr,
@@ -55,10 +62,14 @@ def _mean_row_kernel(
     tl.store(out_ptr + row.to(tl.int64), r.to(out_ptr.dtype.element_ty))
 
 
+@triton.autotune(
+    _col_configs(), key=["dim_size", "inner_size", "ACC", "SQUARE"],
+    prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mean_col_kernel(
     x_ptr, out_ptr,
-    dim_size, inner_size,
+    dim_size, inner_size, outer,
     stride_outer, stride_dim,
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
@@ -84,6 +95,11 @@ def _mean_col_kernel(
              r.to(out_ptr.dtype.element_ty), mask=mask_i)
 
 
+@triton.autotune(
+    [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
+     for b in (256, 512, 1024, 2048, 4096) for w in (4, 8) for s in (1, 2)],
+    key=["split_max", "chunk", "DTYPE", "ACC"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mean_full_fused_kernel(
     x_table, numel_table, part_ptr,
@@ -114,6 +130,11 @@ def _mean_full_fused_kernel(
     tl.store(part_ptr + pid.to(tl.int64), tl.sum(acc, axis=0))
 
 
+@triton.autotune(
+    [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
+     for b in (32, 64, 128, 256, 512, 1024) for w in (1, 2, 4) for s in (1, 2)],
+    key=["split_max", "ACC"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mean_full_final_fused_kernel(
     part_ptr, out_ptr, numel_table,
@@ -135,6 +156,10 @@ def _mean_full_final_fused_kernel(
     tl.store(out_ptr + t.to(tl.int64), r.to(out_ptr.dtype.element_ty))
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "DTYPE", "OUT_DTYPE", "ACC", "SQUARE"],
+    do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mean_row_grouped_kernel(
     x_table, out_table, meta,
@@ -182,6 +207,10 @@ def _mean_row_grouped_kernel(
         last_end += num_tiles
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "DTYPE", "OUT_DTYPE", "ACC", "SQUARE"],
+    do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mean_col_grouped_kernel(
     x_table, out_table, meta,
@@ -245,19 +274,15 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
     kw = {'enable_fp_fusion': False} if square else {}
 
     if inner_size == 1:
-        BLOCK = min(1024, triton.next_power_of_2(dim_size))
-        num_warps = 8 if BLOCK >= 1024 else 4
         _mean_row_kernel[(outer,)](
-            x, out, dim_size, dim_size,
-            BLOCK=BLOCK, ACC=acc, SQUARE=square, num_warps=num_warps, **kw,
+            x, out, dim_size, dim_size, ACC=acc, SQUARE=square, **kw,
         )
     else:
-        BLOCK_I = min(1024, triton.next_power_of_2(inner_size))
-        num_warps = 8 if BLOCK_I >= 1024 else 4
-        _mean_col_kernel[(outer * triton.cdiv(inner_size, BLOCK_I),)](
-            x, out, dim_size, inner_size,
-            dim_size * inner_size, inner_size,
-            BLOCK_I=BLOCK_I, ACC=acc, SQUARE=square, num_warps=num_warps, **kw,
+        _mean_col_kernel[
+            lambda META: (META["outer"] * triton.cdiv(META["inner_size"], META["BLOCK_I"]),)
+        ](
+            x, out, dim_size, inner_size, outer,
+            dim_size * inner_size, inner_size, ACC=acc, SQUARE=square, **kw,
         )
     return out
 
@@ -298,11 +323,10 @@ def _launch_full(tensors: list[torch.Tensor], out_dtype) -> list[torch.Tensor]:
 
     _mean_full_fused_kernel[(n * split_max,)](
         x_table, numel_table, part_buf, split_max, _FULL_CHUNK,
-        DTYPE=tl_dtype, BLOCK=1024, ACC=acc, num_warps=8,
+        DTYPE=tl_dtype, ACC=acc,
     )
     _mean_full_final_fused_kernel[(n,)](
-        part_buf, out_buf, numel_table, split_max,
-        BLOCK=1024, ACC=acc, num_warps=4,
+        part_buf, out_buf, numel_table, split_max, ACC=acc,
     )
     return [out_buf[i] for i in range(n)]
 
@@ -360,8 +384,7 @@ def _grouped_mean(
         _mean_row_grouped_kernel[(num_sms(device),)](
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype, OUT_DTYPE=_TL_DTYPE[out_dtype],
-            BLOCK=BLOCK, ACC=acc, SQUARE=square,
-            num_warps=8 if BLOCK >= 1024 else 4, **kw,
+            BLOCK=BLOCK, ACC=acc, SQUARE=square, **kw,
         )
 
     if col_members:
@@ -373,8 +396,7 @@ def _grouped_mean(
         _mean_col_grouped_kernel[(num_sms(device),)](
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype, OUT_DTYPE=_TL_DTYPE[out_dtype],
-            BLOCK_I=BLOCK_I, ACC=acc, SQUARE=square,
-            num_warps=8 if BLOCK_I >= 1024 else 4, **kw,
+            BLOCK_I=BLOCK_I, ACC=acc, SQUARE=square, **kw,
         )
 
     return {i: (outs[i] if keepdim else outs[i].squeeze(r[1]))

@@ -8,11 +8,19 @@ import torch
 import triton
 import triton.language as tl
 
+from .fh_grouped import _autotune_do_bench, _warps_configs
+
 __all__ = ["oft_sinkhorn_single", "oft_sinkhorn_supported"]
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
+# In-place on upd_ptr: benchmarking re-runs the Sinkhorn iterations, so
+# restore the update tensor after each config trial via restore_value.
+@triton.autotune(
+    _warps_configs(), key=["n_el", "block_size", "HAS_ORTHO"],
+    restore_value=["upd_ptr"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _oft_sinkhorn_kernel(
     upd_ptr,             # (batch, n_el) fp tensor, updated in-place
@@ -86,6 +94,12 @@ def _oft_sinkhorn_kernel(
     tl.store(partial_ptr + b, tl.sum(G * G) * 0.5)
 
 
+# In-place global scaling: repeated benchmarking would compound the scale,
+# so restore upd_ptr after each config trial via restore_value.
+@triton.autotune(
+    _warps_configs(), key=["numel", "batch"],
+    restore_value=["upd_ptr"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _global_scale_kernel(
     upd_ptr,        # (numel,) fp tensor, scaled in-place
@@ -144,8 +158,6 @@ def oft_sinkhorn_single(
 
     BLOCK_R = triton.next_power_of_2(block_size)
     BLOCK_N = triton.next_power_of_2(n_el)
-    tile = BLOCK_R * BLOCK_R * BLOCK_N
-    num_warps = 1 if tile <= 128 else (2 if tile <= 512 else 4)
 
     partials = torch.empty(batch_size, device=update.device, dtype=torch.float32)
     _oft_sinkhorn_kernel[(batch_size,)](
@@ -154,7 +166,6 @@ def oft_sinkhorn_single(
         partials,
         n_el, block_size, iters,
         BLOCK_R=BLOCK_R, BLOCK_N=BLOCK_N, HAS_ORTHO=has_ortho,
-        num_warps=num_warps,
     )
 
     # Global normalization: norm = max(||update||_2, 1e-12), update *= sqrt(numel)/norm
@@ -165,6 +176,5 @@ def oft_sinkhorn_single(
         update, partials,
         numel, batch_size, math.sqrt(numel),
         BLOCK_B=BLOCK_B, BLOCK_E=BLOCK_E,
-        num_warps=4,
     )
     return update

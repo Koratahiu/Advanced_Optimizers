@@ -6,12 +6,22 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import _RestoreState, _autotune_do_bench, _elem_configs, _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table
 
 __all__ = ["triton_foreach_sr_apply_"]
 
 
+# In-place via pointer tables (targets): restore targets around every config
+# trial with _RestoreState hooks (set before each launch).
+_SR_APPLY_STATE = _RestoreState()
+
+
+@triton.autotune(
+    _elem_configs(), key=["G", "DTYPE", "XDTYPE", "MODE", "HAS_TARGET"],
+    pre_hook=_SR_APPLY_STATE.pre, post_hook=_SR_APPLY_STATE.post,
+    do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _sr_apply_grouped_kernel(
     t_table, u_table, n_table, meta,
@@ -192,10 +202,10 @@ def triton_foreach_sr_apply_(
                 )
             else:
                 x_table = t_table  # target = p (dead branch; table never loaded)
+        _SR_APPLY_STATE.tensors = [targets[j] for j in members]
         _sr_apply_grouped_kernel[(num_sms(device),)](
             t_table, u_table, n_table, meta, w_table, x_table, len(members),
             NUM_SM=num_sms(device), DTYPE=_TL_DTYPE[dtype],
             XDTYPE=_TL_DTYPE[x_dtype] if has_target else _TL_DTYPE[torch.float32],
-            BLOCK=1024, MODE=mode, HAS_TARGET=has_target,
-            num_warps=4,
+            MODE=mode, HAS_TARGET=has_target,
         )

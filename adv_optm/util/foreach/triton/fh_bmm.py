@@ -6,7 +6,10 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import (
+    _autotune_do_bench, _gemm_configs, _gemv_configs, _get_meta_table,
+    _grouped_configs, _prune_gemm, _prune_gemv, num_sms,
+)
 from .fh_norm import _get_x_table
 
 __all__ = ["triton_bmm", "triton_foreach_bmm"]
@@ -21,10 +24,14 @@ _BMM_TL_DTYPES = {
 
 
 
+@triton.autotune(
+    _gemm_configs(), key=["M", "N", "K"],
+    prune_configs_by={"early_config_prune": _prune_gemm}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _bmm_gemm_kernel(
     a_ptr, b_ptr, c_ptr,
-    M, N, K,
+    B, M, N, K,
     stride_ab, stride_am, stride_ak,
     stride_bb, stride_bk, stride_bn,
     stride_cb, stride_cm, stride_cn,
@@ -66,10 +73,14 @@ def _bmm_gemm_kernel(
     tl.store(c_ptrs, c, mask=mask_m & mask_n)
 
 
+@triton.autotune(
+    _gemv_configs(), key=["M", "K"],
+    prune_configs_by={"early_config_prune": _prune_gemv}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _bmm_gemv_kernel(
     a_ptr, b_ptr, c_ptr,
-    M, K,
+    B, M, K,
     stride_ab, stride_am, stride_ak,
     stride_bb, stride_bk,
     stride_cb, stride_cm,
@@ -108,6 +119,9 @@ def _bmm_gemv_kernel(
              acc.to(c_ptr.dtype.element_ty), mask=mask_m)
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _bmm_grouped_gemm_kernel(
     a_table, b_table, c_table, meta,
@@ -177,6 +191,9 @@ def _bmm_grouped_gemm_kernel(
         last_end += num_tiles
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _bmm_grouped_gemv_kernel(
     a_table, b_table, c_table, meta,
@@ -259,42 +276,29 @@ def _pair_ok(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
-def _gemm_blocks(M: int, N: int, K: int) -> tuple[int, int, int]:
-    # tl.dot requires >= 16 per dim; keep tiles small (these matrices are tiny).
-    bm = min(32, max(16, triton.next_power_of_2(M)))
-    bn = min(32, max(16, triton.next_power_of_2(N)))
-    bk = min(32, max(16, triton.next_power_of_2(K)))
-    return bm, bn, bk
-
-
-def _gemv_blocks(M: int, K: int) -> tuple[int, int]:
-    bm = min(64, triton.next_power_of_2(M))
-    bk = min(64, triton.next_power_of_2(K))
-    while bm * bk > 4096:  # keep the fp32 tile within register budget
-        bk = max(8, bk // 2)
-    return bm, bk
-
-
 def _launch(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor) -> None:
     B, M, K = a.shape
     N = b.shape[2]
     if N == 1:
-        bm, bk = _gemv_blocks(M, K)
-        _bmm_gemv_kernel[(B * triton.cdiv(M, bm),)](
-            a, b, c, M, K,
+        _bmm_gemv_kernel[
+            lambda META: (META["B"] * triton.cdiv(META["M"], META["BLOCK_M"]),)
+        ](
+            a, b, c, B, M, K,
             a.stride(0), a.stride(1), a.stride(2),
             b.stride(0), b.stride(1),
             c.stride(0), c.stride(1),
-            BLOCK_M=bm, BLOCK_K=bk, num_warps=4,
         )
     else:
-        bm, bn, bk = _gemm_blocks(M, N, K)
-        _bmm_gemm_kernel[(B * triton.cdiv(M, bm) * triton.cdiv(N, bn),)](
-            a, b, c, M, N, K,
+        _bmm_gemm_kernel[
+            lambda META: (
+                META["B"] * triton.cdiv(META["M"], META["BLOCK_M"])
+                * triton.cdiv(META["N"], META["BLOCK_N"]),
+            )
+        ](
+            a, b, c, B, M, N, K,
             a.stride(0), a.stride(1), a.stride(2),
             b.stride(0), b.stride(1), b.stride(2),
             c.stride(0), c.stride(1), c.stride(2),
-            BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=4,
         )
 
 
@@ -365,7 +369,7 @@ def _grouped_bmm(
         kernel[(num_sms(device),)](
             a_table, b_table, c_table, meta, n,
             NUM_SM=num_sms(device), DTYPE=_BMM_TL_DTYPES[dtype],
-            num_warps=4, **kwargs,
+            **kwargs,
         )
     return outs
 

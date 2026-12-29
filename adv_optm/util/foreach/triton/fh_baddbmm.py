@@ -9,7 +9,10 @@ import triton
 import triton.language as tl
 
 from .fh_bmm import _pair_ok
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import (
+    _autotune_do_bench, _gemm_configs, _get_meta_table, _grouped_configs,
+    _prune_gemm, num_sms,
+)
 from .fh_norm import _get_x_table
 
 __all__ = ["triton_baddbmm", "triton_foreach_baddbmm"]
@@ -31,10 +34,14 @@ _ab_table_cache: OrderedDict = OrderedDict()
 
 
 
+@triton.autotune(
+    _gemm_configs(), key=["M", "N", "K"],
+    prune_configs_by={"early_config_prune": _prune_gemm}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _baddbmm_gemm_kernel(
     a_ptr, b_ptr, c_in_ptr, c_ptr,
-    M, N, K,
+    B, M, N, K,
     stride_ab, stride_am, stride_ak,
     stride_bb, stride_bk, stride_bn,
     stride_cb, stride_cm, stride_cn,
@@ -96,6 +103,9 @@ def _baddbmm_gemm_kernel(
     tl.store(c_ptrs, c, mask=mask_mn)
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _baddbmm_grouped_gemm_kernel(
     a_table, b_table, c_in_table, c_table, meta, ab_table,
@@ -235,14 +245,6 @@ def _baddbmm_pair_ok(input, a: torch.Tensor, b: torch.Tensor, compute_dtype) -> 
     )
 
 
-def _gemm_blocks(M: int, N: int, K: int) -> tuple[int, int, int]:
-    # tl.dot requires >= 16 per dim; keep tiles small (these matrices are tiny).
-    bm = min(32, max(16, triton.next_power_of_2(M)))
-    bn = min(32, max(16, triton.next_power_of_2(N)))
-    bk = min(32, max(16, triton.next_power_of_2(K)))
-    return bm, bn, bk
-
-
 def _torch_fallback(input, a: torch.Tensor, b: torch.Tensor, beta: float, alpha: float,
                     compute_dtype=None, out_dtype=None):
     """torch path for pairs the kernels cannot handle (surfaces torch's own errors)."""
@@ -272,9 +274,13 @@ def _launch(input, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
     else:
         sb = sm = sn = 0
         c_in = c  # placeholder pointer; never loaded (beta forced to 0)
-    bm, bn, bk = _gemm_blocks(M, N, K)
-    _baddbmm_gemm_kernel[(B * triton.cdiv(M, bm) * triton.cdiv(N, bn),)](
-        a, b, c_in, c, M, N, K,
+    _baddbmm_gemm_kernel[
+        lambda META: (
+            META["B"] * triton.cdiv(META["M"], META["BLOCK_M"])
+            * triton.cdiv(META["N"], META["BLOCK_N"]),
+        )
+    ](
+        a, b, c_in, c, B, M, N, K,
         a.stride(0), a.stride(1), a.stride(2),
         b.stride(0), b.stride(1), b.stride(2),
         c.stride(0), c.stride(1), c.stride(2),
@@ -282,7 +288,6 @@ def _launch(input, a: torch.Tensor, b: torch.Tensor, c: torch.Tensor,
         beta, alpha,
         COMPUTE_DTYPE=_BMM_TL_DTYPES[compute_dtype],
         OUT_DTYPE=_BMM_TL_DTYPES[out_dtype],
-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=4,
     )
 
 
@@ -362,7 +367,7 @@ def _grouped_baddbmm(
         CIN_DTYPE=_BMM_TL_DTYPES[cin_dtype],
         COMPUTE_DTYPE=_BMM_TL_DTYPES[compute_dtype],
         OUT_DTYPE=_BMM_TL_DTYPES[out_dtype],
-        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, num_warps=4,
+        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
     )
     return outs
 

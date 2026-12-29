@@ -6,7 +6,10 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import (
+    _autotune_do_bench, _gemv_configs, _get_meta_table, _grouped_configs,
+    _prune_gemv, num_sms,
+)
 from .fh_norm import _get_x_table
 
 __all__ = ["triton_mv", "triton_foreach_mv"]
@@ -23,6 +26,10 @@ _MV_TL_DTYPES = {
 
 
 
+@triton.autotune(
+    _gemv_configs(), key=["M", "K"],
+    prune_configs_by={"early_config_prune": _prune_gemv}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mv_kernel(
     a_ptr, v_ptr, c_ptr,
@@ -53,6 +60,9 @@ def _mv_kernel(
     tl.store(c_ptr + offs_m, acc.to(c_ptr.dtype.element_ty), mask=mask_m)
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _mv_grouped_kernel(
     a_table, v_table, c_table, meta,
@@ -115,22 +125,12 @@ def _mv_ok(a: torch.Tensor, v: torch.Tensor) -> bool:
     )
 
 
-def _mv_blocks(M: int, K: int) -> tuple[int, int]:
-    bm = min(64, triton.next_power_of_2(M))
-    bk = min(64, triton.next_power_of_2(K))
-    while bm * bk > 4096:  # keep the fp32 tile within register budget
-        bk = max(8, bk // 2)
-    return bm, bk
-
-
 def _launch(a: torch.Tensor, v: torch.Tensor, c: torch.Tensor) -> None:
     M, K = a.shape
-    bm, bk = _mv_blocks(M, K)
-    _mv_kernel[(triton.cdiv(M, bm),)](
+    _mv_kernel[lambda META: (triton.cdiv(META["M"], META["BLOCK_M"]),)](
         a, v, c, M, K,
         a.stride(0), a.stride(1),
         v.stride(0),
-        BLOCK_M=bm, BLOCK_K=bk, num_warps=4,
     )
 
 
@@ -164,7 +164,7 @@ def _grouped_mv(
     _mv_grouped_kernel[(num_sms(device),)](
         a_table, v_table, c_table, meta, n,
         NUM_SM=num_sms(device), DTYPE=_MV_TL_DTYPES[dtype],
-        BLOCK_M=bm, BLOCK_K=bk, num_warps=4,
+        BLOCK_M=bm, BLOCK_K=bk,
     )
     return outs
 

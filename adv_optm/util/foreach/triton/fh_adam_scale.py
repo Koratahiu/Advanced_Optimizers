@@ -7,12 +7,22 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import _RestoreState, _autotune_do_bench, _elem_configs, _get_meta_table, num_sms
 from .fh_norm import _TL_DTYPE, _get_x_table
 
 __all__ = ["triton_foreach_adam_scale_"]
 
 
+# In-place via pointer tables (ins may alias outs): restore ins/outs around
+# every config trial with _RestoreState hooks (set before each launch).
+_ADAM_SCALE_STATE = _RestoreState()
+
+
+@triton.autotune(
+    _elem_configs(), key=["G", "DTYPE", "CDTYPE", "USE_ATAN2"],
+    pre_hook=_ADAM_SCALE_STATE.pre, post_hook=_ADAM_SCALE_STATE.post,
+    do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _adam_scale_grouped_kernel(
     in_table, out_table, v_table, s_table, meta,
@@ -96,9 +106,9 @@ def triton_foreach_adam_scale_(
             [[sbc2s[j], eps[j], steps[j]] for j in members],
             dtype=torch.float32, device=device,
         )
+        _ADAM_SCALE_STATE.tensors = list(dict.fromkeys([*ins, *outs]))
         _adam_scale_grouped_kernel[(num_sms(device),)](
             in_table, out_table, v_table, s_table, meta, len(members),
             NUM_SM=num_sms(device), DTYPE=_TL_DTYPE[dtype],
-            CDTYPE=tl.float32, USE_ATAN2=use_atan2, BLOCK=1024,
-            num_warps=4,
+            CDTYPE=tl.float32, USE_ATAN2=use_atan2,
         )

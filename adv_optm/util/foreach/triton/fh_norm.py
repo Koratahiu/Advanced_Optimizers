@@ -8,7 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _get_meta_table, num_sms
+from .fh_grouped import (
+    _col_configs, _dot_configs, _grouped_configs, _prune_col, _prune_row,
+    _row_configs, _autotune_do_bench, _get_meta_table, num_sms,
+)
 
 __all__ = ["triton_vector_norm", "triton_foreach_norm"]
 
@@ -21,6 +24,10 @@ _TL_DTYPE = {
 
 
 
+@triton.autotune(
+    _row_configs(), key=["dim_size", "IS_INF"], prune_configs_by={"early_config_prune": _prune_row},
+    do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_row_kernel(
     x_ptr, out_ptr,
@@ -47,10 +54,14 @@ def _vec_norm_row_kernel(
     tl.store(out_ptr + row.to(tl.int64), r.to(out_ptr.dtype.element_ty))
 
 
+@triton.autotune(
+    _col_configs(), key=["dim_size", "inner_size", "IS_INF"],
+    prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_col_kernel(
     x_ptr, out_ptr,
-    dim_size, inner_size,
+    dim_size, inner_size, outer,
     stride_outer, stride_dim,
     BLOCK_I: tl.constexpr,
     IS_INF: tl.constexpr,
@@ -75,6 +86,9 @@ def _vec_norm_col_kernel(
              r.to(out_ptr.dtype.element_ty), mask=mask_i)
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_row_grouped_kernel(
     x_table, out_table, meta,
@@ -119,6 +133,10 @@ def _vec_norm_row_grouped_kernel(
         last_end += num_tiles
 
 
+@triton.autotune(
+    _row_configs(), key=["dim_size", "split", "IS_INF"],
+    prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_row_split_kernel(
     x_ptr, ws_ptr,
@@ -152,6 +170,11 @@ def _vec_norm_row_split_kernel(
     tl.store(ws_ptr + pid, r)
 
 
+@triton.autotune(
+    [triton.Config({"BLOCK_S": b}, num_warps=w, num_stages=s)
+     for b in (32, 64, 128, 256, 512, 1024) for w in (1, 2, 4) for s in (1, 2)],
+    key=["split", "IS_INF"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_row_split_finish_kernel(
     ws_ptr, out_ptr,
@@ -171,6 +194,9 @@ def _vec_norm_row_split_finish_kernel(
     tl.store(out_ptr + row, r.to(out_ptr.dtype.element_ty))
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_row_split_grouped_kernel(
     x_table, ws_ptr, meta,
@@ -222,6 +248,9 @@ def _vec_norm_row_split_grouped_kernel(
         last_end += num_tiles
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_row_split_finish_grouped_kernel(
     ws_ptr, out_table, meta,
@@ -260,6 +289,9 @@ def _vec_norm_row_split_finish_grouped_kernel(
         last_end += rows
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "IS_INF"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _vec_norm_col_grouped_kernel(
     x_table, out_table, meta,
@@ -394,31 +426,24 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
         split = _split_factor(x.device, outer, [dim_size])
         if split > 1:
             chunk_len = triton.cdiv(dim_size, split)
-            BLOCK = min(1024, triton.next_power_of_2(chunk_len))
-            num_warps = 8 if BLOCK >= 1024 else 4
             ws = torch.empty(outer * split, device=x.device, dtype=torch.float32)
             _vec_norm_row_split_kernel[(outer * split,)](
-                x, ws, dim_size, split, chunk_len,
-                BLOCK=BLOCK, IS_INF=is_inf, num_warps=num_warps,
+                x, ws, dim_size, split, chunk_len, IS_INF=is_inf,
             )
             _vec_norm_row_split_finish_kernel[(outer,)](
-                ws, out, split,
-                BLOCK_S=triton.next_power_of_2(split), IS_INF=is_inf, num_warps=4,
+                ws, out, split, IS_INF=is_inf,
             )
         else:
-            BLOCK = min(1024, triton.next_power_of_2(dim_size))
-            num_warps = 8 if BLOCK >= 1024 else 4
             _vec_norm_row_kernel[(outer,)](
-                x, out, dim_size, dim_size,
-                BLOCK=BLOCK, IS_INF=is_inf, num_warps=num_warps,
+                x, out, dim_size, dim_size, IS_INF=is_inf,
             )
     else:
-        BLOCK_I = min(1024, triton.next_power_of_2(inner_size))
-        num_warps = 8 if BLOCK_I >= 1024 else 4
-        _vec_norm_col_kernel[(outer * triton.cdiv(inner_size, BLOCK_I),)](
-            x, out, dim_size, inner_size,
-            dim_size * inner_size, inner_size,
-            BLOCK_I=BLOCK_I, IS_INF=is_inf, num_warps=num_warps,
+        # grid depends on the autotuned BLOCK_I; pass outer as a runtime arg
+        _vec_norm_col_kernel[
+            lambda META: (META["outer"] * triton.cdiv(META["inner_size"], META["BLOCK_I"]),)
+        ](
+            x, out, dim_size, inner_size, outer,
+            dim_size * inner_size, inner_size, IS_INF=is_inf,
         )
     return out
 
@@ -468,15 +493,12 @@ def _grouped_norm(
                 x_table, ws, meta, len(idx),
                 NUM_SM=num_sms(device), DTYPE=tl_dtype,
                 BLOCK=BLOCK, IS_INF=is_inf,
-                num_warps=8 if BLOCK >= 1024 else 4,
             )
             out_table = _get_x_table([outs[i].data_ptr() for i in idx], device, dtype)
-            BLOCK_S = triton.next_power_of_2(split)
             _vec_norm_row_split_finish_grouped_kernel[(num_sms(device),)](
                 ws, out_table, meta, len(idx),
                 NUM_SM=num_sms(device), DTYPE=tl_dtype,
-                BLOCK_S=BLOCK_S, IS_INF=is_inf,
-                num_warps=8 if BLOCK_S >= 1024 else 4,
+                BLOCK_S=triton.next_power_of_2(split), IS_INF=is_inf,
             )
         else:
             meta = _get_meta_table([[r[4], r[2]] for r in row_members], device)
@@ -486,7 +508,6 @@ def _grouped_norm(
                 x_table, out_table, meta, len(idx),
                 NUM_SM=num_sms(device), DTYPE=tl_dtype,
                 BLOCK=BLOCK, IS_INF=is_inf,
-                num_warps=8 if BLOCK >= 1024 else 4,
             )
 
     if col_members:
@@ -499,7 +520,6 @@ def _grouped_norm(
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype,
             BLOCK_I=BLOCK_I, IS_INF=is_inf,
-            num_warps=8 if BLOCK_I >= 1024 else 4,
         )
 
     return {i: (outs[i] if keepdim else outs[i].squeeze(r[1]))

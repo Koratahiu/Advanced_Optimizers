@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from .fh_grouped import _RestoreState, _autotune_do_bench
 from .fh_norm import _TL_DTYPE, _get_x_table, _triton_ok
 
 __all__ = ["triton_vector_atan2_", "triton_foreach_atan2_"]
@@ -28,6 +29,16 @@ def _pair_ok(x: torch.Tensor, y: torch.Tensor) -> bool:
 
 
 
+# In-place kernel: benchmarking re-applies atan2, so restore x after each
+# config trial via restore_value (clone/copy_ of the tensor arg).
+_ATAN2_FUSED_STATE = _RestoreState()
+
+
+@triton.autotune(
+    [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
+     for b in (256, 512, 1024, 2048, 4096) for w in (2, 4, 8) for s in (1, 2)],
+    key=["numel", "CDTYPE"], restore_value=["x_ptr"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _atan2_kernel(
     x_ptr, y_ptr,
@@ -45,6 +56,15 @@ def _atan2_kernel(
     tl.store(x_ptr + offs, r.to(x_ptr.dtype.element_ty), mask=m)
 
 
+# Table-based in-place kernel: tensors live behind x_table, so restore via
+# _RestoreState hooks snapshotting the member xs (set before each launch).
+@triton.autotune(
+    [triton.Config({"BLOCK": b}, num_warps=w, num_stages=s)
+     for b in (256, 512, 1024, 2048, 4096) for w in (2, 4, 8) for s in (1, 2)],
+    key=["numel", "DTYPE", "CDTYPE"],
+    pre_hook=_ATAN2_FUSED_STATE.pre, post_hook=_ATAN2_FUSED_STATE.post,
+    do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _atan2_fused_kernel(
     x_table, y_table,
@@ -77,10 +97,10 @@ def _launch(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     numel = x.numel()
     if numel == 0:
         return x
-    BLOCK = 1024
-    _atan2_kernel[(triton.cdiv(numel, BLOCK),)](
-        x, y, numel,
-        BLOCK=BLOCK, CDTYPE=_compute_dtype(x.dtype), num_warps=4,
+    _atan2_kernel[
+        lambda META: (triton.cdiv(META["numel"], META["BLOCK"]),)
+    ](
+        x, y, numel, CDTYPE=_compute_dtype(x.dtype),
     )
     return x
 
@@ -136,11 +156,12 @@ def triton_foreach_atan2_(
         n = len(members)
         x_table = _get_x_table([xs[i].data_ptr() for i in members], device, dtype)
         y_table = _get_x_table([ys[i].data_ptr() for i in members], device, dtype)
-        BLOCK = 1024
-        _atan2_fused_kernel[(n * triton.cdiv(numel, BLOCK),)](
+        _ATAN2_FUSED_STATE.tensors = [xs[i] for i in members]
+        _atan2_fused_kernel[
+            lambda META: (n * triton.cdiv(META["numel"], META["BLOCK"]),)
+        ](
             x_table, y_table, numel,
-            BLOCK=BLOCK, DTYPE=_TL_DTYPE[dtype], CDTYPE=_compute_dtype(dtype),
-            num_warps=4,
+            DTYPE=_TL_DTYPE[dtype], CDTYPE=_compute_dtype(dtype),
         )
 
     return xs

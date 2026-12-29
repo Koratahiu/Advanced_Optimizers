@@ -6,7 +6,10 @@ import torch
 import triton
 import triton.language as tl
 
-from .fh_grouped import _acc_dtype, _get_meta_table, num_sms
+from .fh_grouped import (
+    _acc_dtype, _autotune_do_bench, _dot_configs, _get_meta_table,
+    _grouped_configs, _prune_dot, num_sms,
+)
 from .fh_norm import _TL_DTYPE, _get_x_table
 
 __all__ = ["triton_dot", "triton_foreach_dot"]
@@ -15,6 +18,10 @@ _DOT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
 
+@triton.autotune(
+    _dot_configs(), key=["n", "ACC"],
+    prune_configs_by={"early_config_prune": _prune_dot}, do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _dot_kernel(
     x_ptr, y_ptr, out_ptr,
@@ -38,6 +45,9 @@ def _dot_kernel(
     tl.store(out_ptr, r.to(out_ptr.dtype.element_ty))
 
 
+@triton.autotune(
+    _grouped_configs(), key=["G", "ACC"], do_bench=_autotune_do_bench,
+)
 @triton.jit
 def _dot_grouped_kernel(
     x_table, y_table, out_table, meta,
@@ -92,19 +102,12 @@ def _dot_ok(x: torch.Tensor, y: torch.Tensor) -> bool:
     )
 
 
-def _dot_blocks(n: int) -> tuple[int, int]:
-    BLOCK = min(1024, triton.next_power_of_2(n))
-    num_warps = 8 if BLOCK >= 1024 else 4
-    return BLOCK, num_warps
-
-
 def _launch(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> None:
     n = x.shape[0]
-    BLOCK, num_warps = _dot_blocks(n)
     _dot_kernel[(1,)](
         x, y, out, n,
         x.stride(0), y.stride(0),
-        BLOCK=BLOCK, ACC=_acc_dtype(x.dtype), num_warps=num_warps,
+        ACC=_acc_dtype(x.dtype),
     )
 
 
@@ -128,12 +131,11 @@ def _grouped_dot(
     out_table = _get_x_table([o.data_ptr() for o in outs], device, dtype)
 
     BLOCK = min(1024, triton.next_power_of_2(max(x.shape[0] for x in x_tensors)))
-    num_warps = 8 if BLOCK >= 1024 else 4
 
     _dot_grouped_kernel[(num_sms(device),)](
         x_table, y_table, out_table, meta, n_pairs,
         NUM_SM=num_sms(device), DTYPE=_TL_DTYPE[dtype],
-        BLOCK=BLOCK, ACC=_acc_dtype(dtype), num_warps=num_warps,
+        BLOCK=BLOCK, ACC=_acc_dtype(dtype),
     )
     return outs
 
