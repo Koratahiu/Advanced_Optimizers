@@ -28,6 +28,7 @@ import triton.language as tl
 
 from .fh_grouped import _RestoreState, _autotune_do_bench, _elem_configs, _get_meta_table, num_sms
 from .fh_norm import _get_x_table
+from .fh_philox import philox_stride as _philox_stride
 
 __all__ = ["triton_foreach_sr_apply_"]
 
@@ -175,22 +176,6 @@ def _sr_apply_grouped_kernel(
 
             tile_idx += NUM_SM
         last_end += num_tiles
-
-
-_DEVICE_PROPS: dict = {}
-
-
-def _philox_stride(numel: int, device: torch.device) -> int:
-    """Grid-stride of torch's philox distribution kernel for a draw of
-    ``numel`` elements (DistributionTemplates.h ``calc_execution_policy``):
-    block_size 256, grid capped at SMs * (max_threads_per_mp // 256)."""
-    props = _DEVICE_PROPS.get(device)
-    if props is None:
-        props = torch.cuda.get_device_properties(device)
-        _DEVICE_PROPS[device] = props
-    grid = min((numel + 255) // 256,
-               props.multi_processor_count * (props.max_threads_per_multi_processor // 256))
-    return 256 * grid
 
 
 def _build_scalar_table(vals: list, device: torch.device) -> torch.Tensor:

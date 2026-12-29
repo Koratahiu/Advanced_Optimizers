@@ -13,6 +13,7 @@ from ...util.foreach.fh_signed_util import (
     _get_random_noise_for_sso_raw,
     _scale_sso_noise,
     apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
+    reserve_sso_draw,
 )
 
 
@@ -127,14 +128,25 @@ def foreach_step(self, group: dict) -> None:
     if self.stochastic_rounding or sso:
         sr_noise = []
         sso_upd = []
+        # SSO draws reserved (philox seed/counter only, no noise buffer)
+        # before the SR draw, preserving the per-param generator order;
+        # the fused stochastic-sign kernel draws in-kernel at apply time
+        # (like bf16 SR). Non-philox-eligible params draw raw U[0, 1)
+        # here and take the batched *2 - 1 transform below.
+        sso_upd_raw = [] if sso else None
         for p in params:
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if sso and not is_vector:
-                # Raw U[0, 1) draw here (generator order interleaved with SR
-                # draws); the *2 - 1 transform is applied batched below.
-                sso_upd.append(_get_random_noise_for_sso_raw(p))
+                spec = reserve_sso_draw(p)
+                if spec is None:
+                    t = _get_random_noise_for_sso_raw(p)
+                    sso_upd.append(t); sso_upd_raw.append(t)
+                else:
+                    sso_upd.append(spec); sso_upd_raw.append(None)
             else:
                 sso_upd.append(None)
+                if sso:
+                    sso_upd_raw.append(None)
             sr_noise.append(
                 param_update._get_random_int_for_sr(p)
                 if (self.stochastic_rounding and p.dtype == torch.bfloat16)
@@ -142,7 +154,7 @@ def foreach_step(self, group: dict) -> None:
             )
 
     if sso:
-        _scale_sso_noise(sso_upd)
+        _scale_sso_noise(sso_upd_raw)
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
                   group['lr'], sr_noise, sso_upd)

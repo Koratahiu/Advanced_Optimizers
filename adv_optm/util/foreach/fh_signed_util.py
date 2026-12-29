@@ -2,7 +2,13 @@ import torch
 import math
 
 from .. import param_update
-from .triton import triton_foreach_atan2_, triton_foreach_norm
+from .triton import (
+    triton_foreach_atan2_,
+    triton_foreach_norm,
+    triton_foreach_sso_noise_,
+    triton_foreach_stochastic_sign_,
+)
+from .triton.fh_philox import philox_draw_advance
 
 
 def _get_random_noise_for_sso_raw(source: torch.Tensor) -> torch.Tensor:
@@ -21,6 +27,45 @@ def _get_random_noise_for_sso_raw(source: torch.Tensor) -> torch.Tensor:
     )
 
 
+def reserve_sso_draw(p: torch.Tensor):
+    """Reserve one SSO draw from ``p``'s device generator, advancing the
+    generator by the draw's philox consumption (so interleaved SR draws
+    via ``torch.randint`` start at the right offset). Returns
+    ``(seed, counter)`` -- the draw is generated in-kernel by
+    ``triton_foreach_stochastic_sign_`` (no noise buffer materialized,
+    like the bf16 SR path) -- or ``None`` if ``p`` is not
+    philox-eligible (non-CUDA / fp64) -- fall back to a raw draw."""
+    if not p.is_cuda or p.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return None
+    gen = param_update.get_generator(p.device)
+    seed_t, offset_t, _ = gen.philox_state(0)
+    ctr = int(offset_t.item()) // 4
+    gen.set_offset(4 * (ctr + philox_draw_advance(p.numel(), p.device)))
+    return (int(seed_t.item()), ctr)
+
+
+def record_sso_draw(p: torch.Tensor):
+    """Reserve one SSO draw and allocate a fresh contiguous ``buffer`` to
+    be filled by ``fill_sso_draws`` (for noise consumed as tensors, e.g.
+    the wd/cwd targets). Returns ``(buffer, seed, counter)`` or ``None``
+    if ``p`` is not philox-eligible."""
+    r = reserve_sso_draw(p)
+    if r is None:
+        return None
+    return (torch.empty(p.shape, device=p.device, dtype=p.dtype), r[0], r[1])
+
+
+def fill_sso_draws(specs: list) -> None:
+    """Fill buffers recorded by ``record_sso_draw`` with U[-1, 1) SSO
+    noise (``*2 - 1`` folded in-kernel, bitwise vs ``.mul_(2).sub_(1)``)
+    in one grouped launch per (device, dtype) bucket. ``None`` entries
+    (vector params / raw fallback) are untouched."""
+    keep = [s for s in specs if s is not None]
+    if keep:
+        triton_foreach_sso_noise_([s[0] for s in keep], [s[1] for s in keep],
+                                  [s[2] for s in keep])
+
+
 def _scale_sso_noise(noises: list) -> None:
     """Apply the U[0, 1) -> U[-1, 1) transform to a list of raw SSO noises
     (None entries untouched) with two batched foreach launches instead of
@@ -35,7 +80,11 @@ def apply_stochastic_sign_(
         noise: list[torch.Tensor] | None,
         is_vector: bool = False
         ) -> tuple[torch.Tensor, ...]:
-    """Iterative L-inf stochastic sign: row/col max-normalize, then sign(v + U[-1,1])."""
+    """Iterative L-inf stochastic sign: row/col max-normalize, then
+    sign(v + U[-1,1]). ``noise`` entries are ``(seed, counter)`` specs
+    (reserved by ``reserve_sso_draw``; drawn in-kernel) or pre-drawn
+    noise tensors; ``None`` entries never draw. With ``noise=None`` the
+    draws are reserved lazily in generator order."""
     if is_vector:
         torch._foreach_sign_(update)
         return update
@@ -52,14 +101,48 @@ def apply_stochastic_sign_(
     torch._foreach_div_(update, R_col)
 
     if noise is None:
-        # Draw raw U[0, 1) per tensor (generator order preserved), then
-        # apply the *2 - 1 transform batched via foreach ops.
-        noise = [_get_random_noise_for_sso_raw(u) for u in update]
-        _scale_sso_noise(noise)
-
-    # Final stochastic step: sign(v + U[-1, 1])
-    torch._foreach_add_(update, noise)
-    torch._foreach_sign_(update)
+        # Lazy draws in generator order (reserve/draw per tensor, so
+        # interleaved philox and raw draws consume the generator in the
+        # reference's order)
+        specs, raw = [], []
+        for u in update:
+            s = reserve_sso_draw(u)
+            if s is None:
+                specs.append(None)
+                raw.append(_get_random_noise_for_sso_raw(u))
+            else:
+                specs.append(s)
+                raw.append(None)
+        philox_idx = [i for i, s in enumerate(specs) if s is not None]
+        if philox_idx:
+            triton_foreach_stochastic_sign_(
+                [update[i] for i in philox_idx],
+                seed=[specs[i][0] for i in philox_idx],
+                counters=[specs[i][1] for i in philox_idx],
+            )
+        raw_idx = [i for i, r in enumerate(raw) if r is not None]
+        if raw_idx:
+            raw_keep = [raw[i] for i in raw_idx]
+            _scale_sso_noise(raw_keep)
+            torch._foreach_add_([update[i] for i in raw_idx], raw_keep)
+            torch._foreach_sign_([update[i] for i in raw_idx])
+    else:
+        # Pre-reserved draws (``(seed, counter)`` specs) and/or pre-drawn
+        # noise tensors: one fused launch per mode -- draw + add + sign
+        # in-kernel, no separate add/sign passes.
+        spec_idx = [i for i, n in enumerate(noise) if isinstance(n, tuple)]
+        if spec_idx:
+            triton_foreach_stochastic_sign_(
+                [update[i] for i in spec_idx],
+                seed=[noise[i][0] for i in spec_idx],
+                counters=[noise[i][1] for i in spec_idx],
+            )
+        tens_idx = [i for i, n in enumerate(noise) if isinstance(n, torch.Tensor)]
+        if tens_idx:
+            triton_foreach_stochastic_sign_(
+                [update[i] for i in tens_idx],
+                noise=[noise[i] for i in tens_idx],
+            )
     return update
 
 def foreach_get_signsgd_wd_target(

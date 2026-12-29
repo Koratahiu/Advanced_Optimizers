@@ -14,6 +14,9 @@ from ...util.foreach.fh_signed_util import (
     _scale_sso_noise,
     apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
     foreach_get_signsgd_wd_target,
+    fill_sso_draws,
+    record_sso_draw,
+    reserve_sso_draw,
 )
 from ...util.foreach.triton import triton_foreach_atan2_
 
@@ -78,18 +81,42 @@ def foreach_step(self, group: dict) -> None:
         sr_noise = []
         if sso:
             sso_upd, sso_wd, sso_cwd = [], [], []
+        # SSO draws reserved in the same per-param order as the SR draws
+        # below (generator advanced manually by the draw's philox
+        # consumption).
+        sso_wd_specs = sso_cwd_specs = None
+        sso_upd_raw = sso_wd_raw = sso_cwd_raw = None
+        if sso:
+            sso_wd_specs, sso_cwd_specs = [], []
+            sso_upd_raw, sso_wd_raw, sso_cwd_raw = [], [], []
         for p in params:
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if sso and not is_vector:
-                # Raw U[0, 1) draws here (generator order interleaved with SR
-                # draws); the *2 - 1 transform is applied batched below.
-                sso_upd.append(_get_random_noise_for_sso_raw(p))
-                sso_wd.append(_get_random_noise_for_sso_raw(p) if geo_wd else None)
-                sso_cwd.append(_get_random_noise_for_sso_raw(p) if (cwd > 0 and 'anchor_data' in self.state[p]) else None)
+                # Update noise first (reference order), reserved only --
+                # drawn in-kernel by the fused stochastic-sign kernel.
+                spec = reserve_sso_draw(p)
+                if spec is None:
+                    t = _get_random_noise_for_sso_raw(p)
+                    sso_upd.append(t); sso_upd_raw.append(t)
+                else:
+                    sso_upd.append(spec); sso_upd_raw.append(None)
+                for lst, specs, raw, active in (
+                        (sso_wd, sso_wd_specs, sso_wd_raw, geo_wd),
+                        (sso_cwd, sso_cwd_specs, sso_cwd_raw,
+                         cwd > 0 and 'anchor_data' in self.state[p])):
+                    if not active:
+                        lst.append(None); specs.append(None); raw.append(None)
+                        continue
+                    spec = record_sso_draw(p)
+                    if spec is None:
+                        t = _get_random_noise_for_sso_raw(p)
+                        lst.append(t); specs.append(None); raw.append(t)
+                    else:
+                        lst.append(spec[0]); specs.append(spec); raw.append(None)
             elif sso:
-                sso_upd.append(None)
-                sso_wd.append(None)
-                sso_cwd.append(None)
+                sso_upd.append(None); sso_upd_raw.append(None)
+                sso_wd.append(None); sso_wd_specs.append(None); sso_wd_raw.append(None)
+                sso_cwd.append(None); sso_cwd_specs.append(None); sso_cwd_raw.append(None)
             sr_noise.append(
                 param_update._get_random_int_for_sr(p)
                 if (self.stochastic_rounding and p.dtype == torch.bfloat16)
@@ -97,9 +124,11 @@ def foreach_step(self, group: dict) -> None:
             )
 
     if sso:
-        _scale_sso_noise(sso_upd)
-        _scale_sso_noise(sso_wd)
-        _scale_sso_noise(sso_cwd)
+        fill_sso_draws(sso_wd_specs)
+        fill_sso_draws(sso_cwd_specs)
+        _scale_sso_noise(sso_upd_raw)
+        _scale_sso_noise(sso_wd_raw)
+        _scale_sso_noise(sso_cwd_raw)
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
                   group['lr'], sr_noise, sso_upd, sso_wd, sso_cwd)
