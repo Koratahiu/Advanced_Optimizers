@@ -1081,7 +1081,7 @@ def test_mutate_grads_on_mutates_grads():
         assert changed, f"{cls.__name__}: mutate_grads=True did not mutate p.grad"
 
 
-# ---------------------------------------------------------------- SR split-foreach apply
+# ---------------------------------------------------------------- SR fused apply
 
 def test_foreach_bitwise_and_kernel_bitwise():
     # triton_foreach_bitwise_and_ must match the per-tensor loop BITWISE on
@@ -1103,6 +1103,95 @@ def test_foreach_bitwise_and_kernel_bitwise():
     triton_foreach_bitwise_and_(xs, -65536)
     assert all(torch.equal(a, b) for a, b in zip(xs, ref)), \
         "triton_foreach_bitwise_and_ not idempotent on second call"
+
+
+def test_sr_fused_kernel_bitwise():
+    # Full fused SR kernel (standard + centered wd, cautious, wd_scaler
+    # full-shape, targets, anchors) must be BITWISE identical to the
+    # split path: fp32 upcast -> _apply_weight_decay -> _foreach_add_ ->
+    # _copy_stochastic_core_.
+    from adv_optm.util.foreach.triton import triton_foreach_sr_apply_
+    from adv_optm.util.foreach.fh_param_update import _apply_weight_decay
+
+    torch.manual_seed(0)
+    shapes = [(8, 16), (16,), (4, 4, 4)]
+    t3 = lambda v: torch.tensor(v, device=DEV, dtype=torch.float32)
+
+    def ref_chain(ps, us, nzs, wd, cwd, tg=None, ctg=None, anchors=None,
+                  cautious=False):
+        out = [p.clone() for p in ps]
+        pc = [p.float() for p in out]
+        uc = [u.float() for u in us]
+        _apply_weight_decay(pc, uc, {'cautious_wd': cautious}, wd, cwd, tg, ctg, anchors)
+        torch._foreach_add_(pc, uc, alpha=-1.0)
+        for p, p32, nz in zip(out, pc, nzs):
+            param_update._copy_stochastic_core_(p, p32, nz.clone(), inplace=True)
+        return out
+
+    def fused(ps, us, nzs, wd, cwd, tg=None, ctg=None, anchors=None,
+              cautious=False):
+        out = [p.clone() for p in ps]
+        nz = [n.clone() for n in nzs]
+        triton_foreach_sr_apply_(out, us, nz, wd=wd, decay_targets=tg,
+                                 cwd=cwd, cwd_targets=ctg, anchors=anchors,
+                                 cautious=cautious)
+        return out
+
+    def make(dtype_u=torch.bfloat16):
+        ps = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
+        us = [torch.randn(s, device=DEV, dtype=dtype_u) for s in shapes]
+        nzs = [param_update._get_random_int_for_sr(p) for p in ps]
+        return ps, us, nzs
+
+    def check(ps, us, nzs, label, **kw):
+        r = ref_chain(ps, us, nzs, **kw)
+        f = fused(ps, us, nzs, **kw)
+        for i, (a, b) in enumerate(zip(r, f)):
+            assert torch.equal(a, b), f"{label} mismatch at {i}"
+
+    # standard wd: uniform floats (alpha), non-uniform (mulsub), 0-dim
+    # tensors, None/0.0 entries, fp32 sources
+    for wd, label in [([0.037] * 3, 'wd uniform'),
+                      ([0.037, 0.011, 0.029], 'wd non-uniform'),
+                      ([t3(0.037), t3(0.011), t3(0.029)], 'wd tensors'),
+                      ([None, 0.011, 0.029], 'wd None entry')]:
+        ps, us, nzs = make()
+        check(ps, us, nzs, label, wd=wd, cwd=None)
+    ps, us, nzs = make(torch.float32)
+    check(ps, us, nzs, 'wd fp32 sources', wd=[0.037, 0.011, 0.029], cwd=None)
+
+    # standard decay target override
+    ps, us, nzs = make()
+    tg = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
+    check(ps, us, nzs, 'decay target', wd=[0.037] * 3, cwd=None, tg=tg)
+
+    # cautious wd (sign mask), uniform and non-uniform
+    ps, us, nzs = make()
+    check(ps, us, nzs, 'cautious uniform', wd=[0.037] * 3, cwd=None, cautious=True)
+    ps, us, nzs = make()
+    check(ps, us, nzs, 'cautious non-uniform', wd=[0.037, 0.011, 0.029], cwd=None, cautious=True)
+
+    # wd_scaler: full-shape fp32 wd entries
+    ps, us, nzs = make()
+    elem = [torch.rand(s, device=DEV, dtype=torch.float32) * 0.05 for s in shapes]
+    check(ps, us, nzs, 'wd full-shape', wd=elem, cwd=None)
+    ps, us, nzs = make()
+    check(ps, us, nzs, 'wd full-shape cautious', wd=elem, cwd=None, cautious=True)
+
+    # centered wd via anchors (fp32 and float8)
+    for adt in (torch.float32, torch.float8_e4m3fn):
+        ps, us, nzs = make()
+        anchors = [torch.randn(s, device=DEV, dtype=torch.bfloat16).to(adt) for s in shapes]
+        check(ps, us, nzs, f'cwd anchors {adt}', wd=None, cwd=[0.021] * 3, anchors=anchors)
+    # centered wd via cwd_target
+    ps, us, nzs = make()
+    ctg = [torch.randn(s, device=DEV, dtype=torch.bfloat16) for s in shapes]
+    check(ps, us, nzs, 'cwd target', wd=None, cwd=[0.021, 0.013, 0.029], ctg=ctg)
+    # both decays + cautious
+    ps, us, nzs = make()
+    anchors = [torch.randn(s, device=DEV, dtype=torch.float32) for s in shapes]
+    check(ps, us, nzs, 'wd + cwd cautious', wd=[0.037] * 3, cwd=[0.021] * 3,
+          anchors=anchors, cautious=True)
 
 
 def test_foreach_stochastic_round_bitwise():
@@ -1201,9 +1290,9 @@ def test_sr_split_apply_wd_bitwise():
     )
 
 
-def test_sr_split_apply_all_decay_kinds():
-    # All decay kinds take the same split-foreach path (wd applied on the
-    # fp32 upcasts by _apply_weight_decay) -- parity holds for:
+def test_sr_fused_apply_all_decay_kinds():
+    # All decay kinds take the full fused SR kernel (no fp32 upcast
+    # temps) -- parity holds for:
     #   * cautious_wd (update-sign mask),
     #   * centered_wd (anchor dequant),
     #   * fisher_wd (FULL-SHAPE per-element scaler, not a per-group scalar).
