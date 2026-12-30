@@ -23,7 +23,7 @@ _BETA2_STATE = _RestoreState()
 
 
 @triton.autotune(
-    _elem_configs(), key=["G", "DTYPE", "CDTYPE", "ROW_BETA"],
+    _elem_configs(), key=["G", "DTYPE", "CDTYPE", "ROW_BETA", "SCALAR_BETA"],
     pre_hook=_BETA2_STATE.pre, post_hook=_BETA2_STATE.post,
     do_bench=_autotune_do_bench,
     cache_results=True,
@@ -36,6 +36,7 @@ def _beta2_grouped_kernel(
     DTYPE: tl.constexpr,
     CDTYPE: tl.constexpr,
     ROW_BETA: tl.constexpr,
+    SCALAR_BETA: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Grouped persistent beta2 update over 2-D tensors. Meta (int32):
@@ -57,7 +58,11 @@ def _beta2_grouped_kernel(
             offs = off + tl.arange(0, BLOCK)
             m = offs < numel
 
-            if ROW_BETA:
+            if SCALAR_BETA:
+                # 0-dim beta2 (scalar layers, 1-D params): one element
+                # broadcast to the whole tile.
+                b = tl.load(b_ptr)
+            elif ROW_BETA:
                 b = tl.load(b_ptr + offs // cols, mask=m, other=0.0)
             else:
                 b = tl.load(b_ptr + offs % cols, mask=m, other=0.0)
@@ -83,19 +88,20 @@ def triton_foreach_beta2_update_(
 ) -> None:
     """Fused ``v = beta2 * v + (1 - beta2) * g * g`` for tensor beta2s.
 
-    Lists index-aligned; grads/vs are 2-D, contiguous, and dtype-matched
-    per tensor; beta2s are fp32 tensors of shape (R, 1) or (1, C).
-    Torch fallback (CPU / non-contig / dtype mismatch) preserves the
-    reference chain: ``mul_`` + ``addcmul_(grad, grad * (1 - beta2))``.
+    Lists index-aligned; grads/vs are contiguous and dtype-matched per
+    tensor (1-D or 2-D); beta2s are fp32 tensors of shape (R, 1), (1, C),
+    or 0-dim (scalar layers / 1-D params). Only the safety fallback
+    (CPU / non-contig / dtype mismatch) uses the torch chain: ``mul_`` +
+    ``addcmul_(grad, grad * (1 - beta2))``.
     """
     if not vs:
         return
     buckets: dict = {}
     fallback = []
     for j, (v, g, b) in enumerate(zip(vs, grads, beta2s)):
-        if (v.dtype != g.dtype or v.dim() != 2 or g.dim() != 2
-                or not v.is_cuda or not v.is_contiguous() or not g.is_contiguous()
-                or b.dim() != 2 or b.dtype != torch.float32):
+        if (v.dtype != g.dtype or not v.is_cuda or not v.is_contiguous()
+                or not g.is_contiguous() or b.dim() not in (0, 2)
+                or b.dtype != torch.float32):
             fallback.append(j)
             continue
         buckets.setdefault((v.device, v.dtype), []).append(j)
@@ -104,16 +110,25 @@ def triton_foreach_beta2_update_(
         vs[j].mul_(beta2s[j])
         vs[j].addcmul_(grads[j], grads[j] * (1.0 - beta2s[j]))
 
+    def _regime(b):
+        # (scalar, row_beta): 0-dim / (1, 1) beta2 is a single broadcast
+        # element; (R, 1) indexes by row; (1, C) indexes by column.
+        if b.dim() == 0 or b.shape == (1, 1):
+            return (True, False)
+        return (False, b.shape[1] == 1)
+
     for members in buckets.values():
         device = vs[members[0]].device
         dtype = vs[members[0]].dtype
-        # one launch per ROW_BETA regime: beta2 (R, 1) vs (1, C)
-        for row_beta in (True, False):
-            sub = [j for j in members if (beta2s[j].shape[1] == 1) == row_beta]
+        for scalar_beta, row_beta in ((True, False), (False, True), (False, False)):
+            sub = [j for j in members if _regime(beta2s[j]) == (scalar_beta, row_beta)]
             if not sub:
                 continue
+            # 1-D tensors enter as rows=1, cols=numel (scalar beta2 only).
             meta = _get_meta_table(
-                [[vs[j].numel(), vs[j].shape[0], vs[j].shape[1]] for j in sub], device)
+                [[vs[j].numel(),
+                  vs[j].shape[0] if vs[j].dim() == 2 else 1,
+                  vs[j].shape[-1]] for j in sub], device)
             v_table = _get_x_table([vs[j].data_ptr() for j in sub], device, dtype)
             g_table = _get_x_table([grads[j].data_ptr() for j in sub], device, dtype)
             b_table = _get_x_table([beta2s[j].data_ptr() for j in sub], device,
@@ -123,5 +138,6 @@ def triton_foreach_beta2_update_(
                 v_table, g_table, b_table, meta, len(sub),
                 NUM_SM=num_sms(device), DTYPE=_TL_DTYPE[dtype],
                 CDTYPE=_acc_dtype(dtype), ROW_BETA=row_beta,
+                SCALAR_BETA=scalar_beta,
                 enable_fp_fusion=False,
             )

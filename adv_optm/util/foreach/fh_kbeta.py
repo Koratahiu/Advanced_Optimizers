@@ -35,6 +35,9 @@ class ForeachKourkoutasHelper:
         self.layer_state = {}
         self.layer_info = {}
         self._current_step_prepared = -1
+        # Raw beta2 list from the last prepare_step; the mean is computed
+        # lazily on read so prepare_step itself stays sync-free.
+        self._last_beta2_log = []
         self._build_layer_info_if_needed()
 
     def _build_layer_info_if_needed(self):
@@ -115,19 +118,22 @@ class ForeachKourkoutasHelper:
             weight = min(1.0, current_step / k_warmup_steps) if k_warmup_steps > 0 else 1.0
             beta2 = (1.0 - weight) * beta2_max + weight * beta2_target
 
-            # Scalar layers store a plain float (the common case); tensor
-            # beta2 (OFT / LoRA row/col) stays a tensor for broadcasting.
-            self.layer_state[layer_key]['dynamic_beta2'] = (
-                beta2.item() if isinstance(beta2, torch.Tensor) and beta2.numel() == 1
-                else beta2
-            )
+            # Always store beta2 as a tensor (0-dim for scalar layers,
+            # row/col-shaped for OFT/LoRA); foreach_beta2_update handles
+            # 0-dim tensor scalars, so no .item() sync is needed.
+            self.layer_state[layer_key]['dynamic_beta2'] = beta2
             accumulator.zero_()
-            beta2_log.append(self.layer_state[layer_key]['dynamic_beta2'])
-        if beta2_log:
-            self.last_beta2_stats = {
-                'mean': sum(b.mean().item() if isinstance(b, torch.Tensor) else float(b)
-                            for b in beta2_log) / len(beta2_log)
-            }
+            beta2_log.append(beta2)
+        self._last_beta2_log = beta2_log
+
+    @property
+    def last_beta2_stats(self):
+        """Mean dynamic beta2 across layers; syncs only when read."""
+        if not self._last_beta2_log:
+            return {}
+        means = [b.mean().item() if isinstance(b, torch.Tensor) else float(b)
+                 for b in self._last_beta2_log]
+        return {'mean': sum(means) / len(means)}
 
     def maybe_prepare_step(self, current_step: int, device):
         if self._current_step_prepared < current_step:
@@ -175,22 +181,23 @@ class ForeachKourkoutasHelper:
 def foreach_beta2_update(exp_avg_sqs, grads, beta2s) -> None:
     """``v = beta2 * v + (1 - beta2) * g^2`` with per-param beta2 (float or tensor).
 
-    Scalar beta2s use the batched ``_foreach_addcmul_(scalars=...)`` form;
-    tensor beta2s (OFT / LoRA row/col, dim > 0) mirror the reference's
-    ``grad * (1 - beta2)`` materialization, since foreach scalars only
-    accept floats / 0-dim tensors.
+    Float beta2s (the unmapped-layer fallback) use the batched
+    ``_foreach_addcmul_`` form. Tensor beta2s (0-dim scalars from
+    prepare_step, or OFT / LoRA row/col shapes) go through the fused
+    triton kernel in all cases (scalar / row / col regimes); only the
+    CPU / non-contig safety fallback uses the torch chain. Keeping beta2
+    as a tensor avoids the ``.item()`` sync in prepare_step.
     """
-    scalar_idx = [i for i, b in enumerate(beta2s) if not isinstance(b, torch.Tensor) or b.dim() == 0]
-    tensor_idx = [i for i, b in enumerate(beta2s) if isinstance(b, torch.Tensor) and b.dim() > 0]
-    if scalar_idx:
-        torch._foreach_mul_([exp_avg_sqs[i] for i in scalar_idx],
-                            [beta2s[i] for i in scalar_idx])
+    float_idx = [i for i, b in enumerate(beta2s) if not isinstance(b, torch.Tensor)]
+    tensor_idx = [i for i, b in enumerate(beta2s) if isinstance(b, torch.Tensor)]
+    if float_idx:
+        torch._foreach_mul_([exp_avg_sqs[i] for i in float_idx],
+                            [beta2s[i] for i in float_idx])
         torch._foreach_addcmul_(
-            [exp_avg_sqs[i] for i in scalar_idx],
-            [grads[i] for i in scalar_idx], [grads[i] for i in scalar_idx],
-            scalars=[1.0 - beta2s[i] for i in scalar_idx])
+            [exp_avg_sqs[i] for i in float_idx],
+            [grads[i] for i in float_idx], [grads[i] for i in float_idx],
+            scalars=[1.0 - beta2s[i] for i in float_idx])
     if tensor_idx:
-        # fused: single grouped launch, no `scaled` temp (see fh_beta2)
         triton_foreach_beta2_update_(
             [exp_avg_sqs[i] for i in tensor_idx],
             [grads[i] for i in tensor_idx],

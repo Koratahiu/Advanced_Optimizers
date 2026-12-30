@@ -19,8 +19,9 @@ class KourkoutasHelper:
         self._current_step_prepared = -1
         self.use_current_step = use_current_step
 
-        # Store stats for external logging (e.g., TensorBoard)
-        self.last_beta2_stats = {}
+        # Raw beta2 list from the last prepare_step; the mean is computed
+        # lazily on read so prepare_step itself stays sync-free.
+        self._last_beta2_log = []
 
         # This ensures the map is complete before the first backward pass,
         # making it compatible with fused back pass mechanisms.
@@ -183,24 +184,26 @@ class KourkoutasHelper:
                 weight = 1.0
             beta2 = (1.0 - weight) * beta2_max + weight * beta2_target
 
-            # Store the final calculated beta2 in the helper's transient state for this step.
-            if isinstance(beta2, torch.Tensor) and beta2.numel() == 1 and not group.get('compiled_optimizer', False):
-                self.layer_state[layer_key]['dynamic_beta2'] = beta2.item()
-            else:
-                self.layer_state[layer_key]['dynamic_beta2'] = beta2
+            # Store the final calculated beta2 as a tensor (0-dim for scalar
+            # layers, row/col-shaped for OFT/LoRA); downstream step fns
+            # already handle tensor beta2, so no .item() sync is needed.
+            self.layer_state[layer_key]['dynamic_beta2'] = beta2
 
             # Reset the accumulator for the next optimizer step.
             accumulator.zero_()
 
             beta2_log.append(self.layer_state[layer_key]['dynamic_beta2'])
 
-        # Compute stats for TensorBoard
-        if beta2_log:
-            # Handles lists containing both standard floats and heterogeneous tensors
-            means = [b.mean().item() if isinstance(b, torch.Tensor) else float(b) for b in beta2_log]
-            self.last_beta2_stats = {
-                'mean': sum(means) / len(means)
-            }
+        self._last_beta2_log = beta2_log
+
+    @property
+    def last_beta2_stats(self):
+        """Mean dynamic beta2 across layers; syncs only when read."""
+        if not self._last_beta2_log:
+            return {}
+        means = [b.mean().item() if isinstance(b, torch.Tensor) else float(b)
+                 for b in self._last_beta2_log]
+        return {'mean': sum(means) / len(means)}
 
     def maybe_prepare_step(self, current_step: int, device):
         """
