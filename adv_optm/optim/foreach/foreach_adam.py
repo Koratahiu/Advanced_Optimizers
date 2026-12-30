@@ -10,6 +10,7 @@ from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collec
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_update_util import _foreach_get_fisher_wd_scaler
+from ...util.foreach.fh_kbeta import foreach_beta2_update
 from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_adam_scale_
 
 A = 4 / math.pi
@@ -21,10 +22,7 @@ def foreach_step(self, group: dict) -> None:
     if not params:
         return
 
-    grads = [p.grad for p in params]
-
-    # state_precision 'fp32' accumulates in fp32 
-    grads = _foreach_upcast_grads_for_precision(grads, group)
+    raw_grads = [p.grad for p in params]
 
     beta1 = group['betas'][0]
     cwd = group.get('centered_wd', 0.0)
@@ -33,10 +31,18 @@ def foreach_step(self, group: dict) -> None:
     state_steps = []
     anchors = []
     adaptive_eps = []
+    beta2s = []
 
+    # Kourkoutas-β: prepare once per distinct pre-increment step (mirrors the
+    # reference's maybe_prepare_step inside step_parameter) and collect the
+    # dynamic beta2 per param; bias correction still uses the static betas[1].
+    use_kbeta = group.get('kourkoutas_beta', False)
     for p in params:
         state = self.state[p]
         self._init_state(p, group)
+        if use_kbeta:
+            self.kourkoutas_helper.maybe_prepare_step(state['step'], p.device)
+            beta2s.append(self.kourkoutas_helper.get_beta2(p, group))
         if beta1 > 0:
             exp_avgs.append(state['exp_avg'])
         exp_avg_sqs.append(state['exp_avg_sq'])
@@ -52,6 +58,14 @@ def foreach_step(self, group: dict) -> None:
 
         eps = group['eps']
         adaptive_eps.append(scale_eps(eps, p))
+
+    if use_kbeta:
+        # Accumulate this step's raw grads for the next prepare_step (before
+        # upcast/ortho, which the reference applies inside _step_parameter).
+        self.kourkoutas_helper.accumulate(params, raw_grads)
+
+    # state_precision 'fp32' accumulates in fp32
+    grads = _foreach_upcast_grads_for_precision(raw_grads, group)
 
     # Group anchors and adaptive_eps by (device, dtype) to match the parameter grouping
     anchor_groups: dict = {}
@@ -76,6 +90,7 @@ def foreach_step(self, group: dict) -> None:
         cwd=group.get('centered_wd', 0.0), mutate_grads=group.get('mutate_grads', False),
         wd=group['weight_decay'], ortho_mode=group.get('orthogonal_gradient', 'disabled'),
         normed_mt=group.get('normed_momentum', False),
+        beta2s=beta2s if use_kbeta else None,
     )
     _adam_core(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
                anchor_groups, eps_groups, group['lr'], cfg)
@@ -94,9 +109,11 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
 
     normed_mt = cfg['normed_mt']
 
-    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps, noise_list)
+    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs,
+                                    state_steps, noise_list, cfg.get('beta2s'))
 
-    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_noise) in grouped.values():
+    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_noise,
+         g_beta2s) in grouped.values():
         if len(g_params) == 0:
             continue
 
@@ -115,8 +132,11 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
             sbc2s = None
             step_sizes = [lr] * len(g_params)
 
-        torch._foreach_mul_(g_exp_avg_sqs, beta2)
-        torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
+        if g_beta2s is not None and g_beta2s[0] is not None:
+            foreach_beta2_update(g_exp_avg_sqs, g_grads, g_beta2s)
+        else:
+            torch._foreach_mul_(g_exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
 
         # Fused denom+scale (fh_adam_scale): one grouped launch, no full-size
         # denom temp. Off for fisher_wd (needs the materialized denom),

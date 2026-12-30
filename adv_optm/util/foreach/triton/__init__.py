@@ -18,6 +18,7 @@ from .fh_sso import (
 from .fh_bitwise_and import triton_foreach_bitwise_and_
 from .fh_ns_prep import triton_foreach_ns_prep
 from .fh_index_put import triton_foreach_index_put_
+from .fh_beta2 import triton_foreach_beta2_update_
 
 __all__ = [
     "triton_foreach_atan2_",
@@ -44,4 +45,5 @@ __all__ = [
     "triton_foreach_bitwise_and_",
     "triton_foreach_ns_prep",
     "triton_foreach_index_put_",
+    "triton_foreach_beta2_update_",
 ]

@@ -10,6 +10,7 @@ from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collec
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
 from ...util.foreach.fh_param_update import foreach_apply_parameter_update
 from ...util.foreach.fh_update_util import _foreach_get_fisher_wd_scaler
+from ...util.foreach.fh_kbeta import foreach_beta2_update
 from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_adam_scale_
 
 A = 4 / math.pi
@@ -23,10 +24,7 @@ def foreach_step(self, group: dict) -> None:
         return
     all_params = params
 
-    grads = [p.grad for p in params]
-
-    # state_precision 'fp32' accumulates in fp32
-    grads = _foreach_upcast_grads_for_precision(grads, group)
+    raw_grads = [p.grad for p in params]
 
     beta1 = group['betas'][0]
     cwd = group.get('centered_wd', 0.0)
@@ -36,10 +34,17 @@ def foreach_step(self, group: dict) -> None:
     clip_vals = []
     anchors = []
     adaptive_eps = []
+    beta2s = []
 
+    # Kourkoutas-β: prepare once per distinct pre-increment step (mirrors the
+    # reference) and collect the dynamic beta2 per param.
+    use_kbeta = group.get('kourkoutas_beta', False)
     for p in params:
         state = self.state[p]
         self._init_state(p, group)
+        if use_kbeta:
+            self.kourkoutas_helper.maybe_prepare_step(state['step'], p.device)
+            beta2s.append(self.kourkoutas_helper.get_beta2(p, group))
         if beta1 > 0:
             exp_avgs.append(state['exp_avg'])
         exp_avg_sqs.append(state['exp_avg_sq'])
@@ -58,6 +63,14 @@ def foreach_step(self, group: dict) -> None:
         adaptive_eps.append(scale_eps(eps, p))
         if state['step'] == 0:
             _foreach_init_vt(state, p.grad)
+
+    if use_kbeta:
+        # Accumulate this step's raw grads for the next prepare_step, before
+        # the first-step skip below (the reference accumulates even on step 0).
+        self.kourkoutas_helper.accumulate(params, raw_grads)
+
+    # state_precision 'fp32' accumulates in fp32
+    grads = _foreach_upcast_grads_for_precision(raw_grads, group)
 
     # First-step skip for non-atan2, non-spectral modes (v is already
     # initialized above; no update needed on step 0). The reference skips
@@ -78,6 +91,7 @@ def foreach_step(self, group: dict) -> None:
             clip_vals = [clip_vals[i] for i in keep]
             adaptive_eps = [adaptive_eps[i] for i in keep]
             anchors = [anchors[i] for i in keep] if anchors else anchors
+            beta2s = [beta2s[i] for i in keep] if beta2s else beta2s
 
     # Group anchors and adaptive_eps by (device, dtype) to match the parameter grouping
     anchor_groups: dict = {}
@@ -93,13 +107,14 @@ def foreach_step(self, group: dict) -> None:
         eps_groups[key].append(adaptive_eps[i])
 
     _foreach_step(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
-                  clip_vals, anchor_groups, eps_groups, group['lr'])
+                  clip_vals, anchor_groups, eps_groups, group['lr'],
+                  beta2s if use_kbeta else None)
 
     for p in all_params:
         self.state[p]['step'] += 1
 
 @torch.no_grad()
-def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, clip_vals, anchor_groups, eps_groups, lr) -> None:
+def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, clip_vals, anchor_groups, eps_groups, lr, beta2s=None) -> None:
     beta1, beta2 = group['betas']
     use_atan2 = self.use_atan2
     nesterov = group.get('nesterov', False)
@@ -113,9 +128,11 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs, state_steps, clip_vals)
+    grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs,
+                                    state_steps, clip_vals, beta2s)
 
-    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_clip_vals) in grouped.values():
+    for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_clip_vals,
+         g_beta2s) in grouped.values():
 
         # Fused denom+normalize (fh_adam_scale), reading v BEFORE the v_t
         # update below. Off for fisher_wd (needs the pre-eps denom) and for
@@ -143,8 +160,11 @@ def _foreach_step(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state
             denom = torch._foreach_sqrt(g_exp_avg_sqs)
 
         # Update second moment v_t for the next step using raw g_t
-        torch._foreach_mul_(g_exp_avg_sqs, beta2)
-        torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
+        if g_beta2s is not None and g_beta2s[0] is not None:
+            foreach_beta2_update(g_exp_avg_sqs, g_grads, g_beta2s)
+        else:
+            torch._foreach_mul_(g_exp_avg_sqs, beta2)
+            torch._foreach_addcmul_(g_exp_avg_sqs, g_grads, g_grads, value=1.0 - beta2)
 
         # Compute fisher_wd scaler using the fresh denom (before modifying it).
         # denom does not carry eps yet here, so pass the adaptive eps list

@@ -9,6 +9,7 @@ from ..util.factorization_util import _get_effective_shape, _reconstruct_state, 
 from ..util.update_util import _init_fisher_wd_scaler, _get_fisher_wd_scaler
 from ..util.OrthoGrad import _orthogonalize_gradient
 from ..util.Kourkoutas import KourkoutasHelper
+from ..util.foreach.fh_kbeta import ForeachKourkoutasHelper
 from ..util.scaled_optm import scale_update, is_spectral, init_spectral_norm, scale_eps
 from ..util.centered_decay import _init_anchor
 from ..util.state_util import init_state_tensor, get_state, set_state, upcast_grad_for_precision
@@ -172,7 +173,7 @@ class AdamW_adv(torch.optim.Optimizer):
         check_foreach(foreach, state_precision=state_precision, nnmf_factor=nnmf_factor,
                       vector_reshape=vector_reshape, centered_wd=centered_wd,
                       centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer,
-                      extra=[(factored_2nd, "factored_2nd"), (kourkoutas_beta, "kourkoutas_beta")])
+                      extra=[(factored_2nd, "factored_2nd")])
 
         defaults = {
             "lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay,
@@ -199,7 +200,7 @@ class AdamW_adv(torch.optim.Optimizer):
         self.init_step()
 
         if self.kourkoutas_beta:
-            self.kourkoutas_helper = KourkoutasHelper(self)
+            self.kourkoutas_helper = ForeachKourkoutasHelper(self) if foreach else KourkoutasHelper(self)
 
         if self.stochastic_rounding:
             # For deterministic stochastic rounding, we need to seed the generator

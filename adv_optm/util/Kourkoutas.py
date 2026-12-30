@@ -52,9 +52,14 @@ class KourkoutasHelper:
 
             for p in group['params']:
                 # The mapping is static and should not depend on the presence of a gradient.
+                # Capture the 'adam_' prefix now: Muon/AdaMuon _init_state
+                # flips group['adam_kourkoutas_beta'] to False for muon params.
                 layer_key = self.optimizer.layer_key_fn(p)
                 if layer_key not in self.layer_info:
-                    self.layer_info[layer_key] = {'params': [], 'group_ref': group}
+                    self.layer_info[layer_key] = {
+                        'params': [], 'group_ref': group,
+                        'prefix': 'adam_' if group.get('adam_kourkoutas_beta', False) else '',
+                    }
                 self.layer_info[layer_key]['params'].append(p)
 
         self._layer_info_built = True
@@ -136,11 +141,11 @@ class KourkoutasHelper:
         beta2_log = []
         master_defaults = self.optimizer.defaults
 
+        # layer_info was built once from the enabled groups; do not re-check
+        # the group flag here (Muon/AdaMuon _init_state flips
+        # 'adam_kourkoutas_beta' to False for muon params).
         for layer_key, info in self.layer_info.items():
             group = info['group_ref']
-
-            if not group.get('kourkoutas_beta', False) and not group.get('adam_kourkoutas_beta', False):
-                continue
 
             # Retrieve the EMA tensor. This function ensures the tensor is present
             # in self.optimizer.state[p] for all parameters, ensuring state_dict support.
@@ -156,7 +161,7 @@ class KourkoutasHelper:
             # In hybrid optimizers like Muon_adv, the Kourkoutas-related keys in the
             # defaults and param_groups are prefixed with 'adam_' to avoid conflicts.
             # We must detect this case and use the correct key names.
-            prefix = 'adam_' if group.get('adam_kourkoutas_beta', False) else ''
+            prefix = info.get('prefix', '')
 
             ema_alpha = group.get(f'{prefix}ema_alpha', master_defaults[f'{prefix}ema_alpha'])
             betas_tuple = group.get(f'{prefix}betas', master_defaults[f'{prefix}betas'])

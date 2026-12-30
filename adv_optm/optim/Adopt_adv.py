@@ -7,6 +7,7 @@ from ..util import param_update
 from ..util.factorization_util import _get_effective_shape, _reconstruct_state, _factorize_state, _nnmf
 from ..util.OrthoGrad import _orthogonalize_gradient
 from ..util.Kourkoutas import KourkoutasHelper
+from ..util.foreach.fh_kbeta import ForeachKourkoutasHelper
 from ..util.update_util import _init_fisher_wd_scaler, _get_fisher_wd_scaler
 from ..util.scaled_optm import scale_update, is_spectral, init_spectral_norm, scale_eps
 from ..util.centered_decay import _init_anchor
@@ -164,7 +165,7 @@ class Adopt_adv(torch.optim.Optimizer):
         check_foreach(foreach, state_precision=state_precision, nnmf_factor=nnmf_factor,
                       vector_reshape=vector_reshape, centered_wd=centered_wd,
                       centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer,
-                      extra=[(factored_2nd, "factored_2nd"), (kourkoutas_beta, "kourkoutas_beta")])
+                      extra=[(factored_2nd, "factored_2nd")])
 
         state_precision = state_precision.lower()
         valid_precisions = {"auto", "fp32", "factored", "bf16_sr", "fp16", "int8_sr"}
@@ -201,7 +202,7 @@ class Adopt_adv(torch.optim.Optimizer):
         self.init_step()
 
         if self.kourkoutas_beta:
-            self.kourkoutas_helper = KourkoutasHelper(self)
+            self.kourkoutas_helper = ForeachKourkoutasHelper(self) if foreach else KourkoutasHelper(self)
 
         if self.stochastic_rounding:
             # For deterministic stochastic rounding, we need to seed the generator

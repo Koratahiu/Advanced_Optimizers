@@ -8,6 +8,7 @@ from ..util.scaled_optm import scale_update, init_spectral_norm, scale_eps
 from ..util.factorization_util import _get_effective_shape, _factorize_state, _reconstruct_state
 from ..util.OrthoGrad import _orthogonalize_gradient
 from ..util.Kourkoutas import KourkoutasHelper
+from ..util.foreach.fh_kbeta import ForeachKourkoutasHelper
 from ..util import Muon_AuxAdam
 from ..util.centered_decay import _init_anchor
 from typing import Optional
@@ -244,7 +245,6 @@ class AdaMuon_adv(torch.optim.Optimizer):
                       vector_reshape=vector_reshape, centered_wd=centered_wd,
                       centered_wd_mode=centered_wd_mode, compiled_optimizer=compiled_optimizer,
                       extra=[(factored_2nd, "factored_2nd"), (low_rank_ortho, "low_rank_ortho"),
-                             (adam_kourkoutas_beta, "adam_kourkoutas_beta"),
                              (adam_nnmf_factor, "adam_nnmf_factor"),
                              (adam_factored_2nd, "adam_factored_2nd")],
                       adam_state_precision=adam_state_precision)
@@ -295,11 +295,14 @@ class AdaMuon_adv(torch.optim.Optimizer):
 
         super().__init__(params, defaults)
 
-        self.init_step()
-
+        # Build the helper before init_step(): _init_state flips
+        # group['adam_kourkoutas_beta'] to False for muon params, so a
+        # post-init_step group scan would miss the flag entirely.
         self.kourkoutas_helper = None
-        if any(group.get('adam_kourkoutas_beta', False) for group in self.param_groups):
-            self.kourkoutas_helper = KourkoutasHelper(self)
+        if adam_kourkoutas_beta:
+            self.kourkoutas_helper = ForeachKourkoutasHelper(self) if foreach else KourkoutasHelper(self)
+
+        self.init_step()
 
         if self.stochastic_rounding:
             # For deterministic stochastic rounding, we need to seed the generator

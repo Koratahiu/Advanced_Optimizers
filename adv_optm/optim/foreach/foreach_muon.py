@@ -70,6 +70,13 @@ def foreach_step(self, group: dict) -> None:
     muon_idx = [i for i, p in enumerate(params) if self.state[p]['is_muon']]
     adam_idx = [i for i, p in enumerate(params) if not self.state[p]['is_muon']]
 
+    if adam_idx and self.kourkoutas_helper is not None:
+        # Accumulate the aux-Adam params' raw grads for the next prepare_step,
+        # before the aux core upcasts/orthonormalizes them. Gate on the helper
+        # (not the group flag: _init_state flips it for muon params).
+        self.kourkoutas_helper.accumulate(
+            [params[i] for i in adam_idx],
+            [params[i].grad for i in adam_idx])
     if adam_idx:
         _foreach_step_adam(self, group, [params[i] for i in adam_idx],
                            [random_int_tensors[i] for i in adam_idx],

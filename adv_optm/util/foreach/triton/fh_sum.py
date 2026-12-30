@@ -1,4 +1,4 @@
-"""Fused torch.sum(dim, keepdim). Row/col kernels; grouped persistent launches per (dtype, device) bucket. Fallback: torch for CPU / non-contig / tuple dim / empty / 0-dim."""
+"""Fused torch.sum(dim, keepdim) + square=True (fused x*x, bitwise vs materialized product). Row/col kernels; grouped persistent launches per (dtype, device) bucket. Fallback: torch for CPU / non-contig / tuple dim / empty / 0-dim."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ __all__ = ["triton_vector_sum", "triton_foreach_sum"]
 
 
 @triton.autotune(
-    _row_configs(), key=["dim_size", "ACC"],
+    _row_configs(), key=["dim_size", "ACC", "SQUARE"],
     prune_configs_by={"early_config_prune": _prune_row}, do_bench=_autotune_do_bench,
     cache_results=True,
 )
@@ -28,6 +28,7 @@ def _sum_row_kernel(
     dim_size, stride_row,
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Reduce the contiguous axis (inner == 1). One program per row -> scalar sum."""
     row = tl.program_id(0)
@@ -37,13 +38,17 @@ def _sum_row_kernel(
         offs = off + tl.arange(0, BLOCK)
         m = offs < dim_size
         x = tl.load(base + offs, mask=m, other=0.0)
+        if SQUARE:
+            # fused t*t: square in ACC (fp32 opmath for bf16/fp16), round to
+            # storage dtype before accumulating (see _launch)
+            x = (x.to(ACC) * x.to(ACC)).to(x_ptr.dtype.element_ty)
         acc += x.to(ACC)
     r = tl.sum(acc, axis=0)
     tl.store(out_ptr + row.to(tl.int64), r.to(out_ptr.dtype.element_ty))
 
 
 @triton.autotune(
-    _col_configs(), key=["dim_size", "inner_size", "ACC"],
+    _col_configs(), key=["dim_size", "inner_size", "ACC", "SQUARE"],
     prune_configs_by={"early_config_prune": _prune_col}, do_bench=_autotune_do_bench,
     cache_results=True,
 )
@@ -54,6 +59,7 @@ def _sum_col_kernel(
     stride_outer, stride_dim,
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Reduce a strided axis (inner > 1). One program per (outer-row, inner-block)."""
     pid = tl.program_id(0)
@@ -66,13 +72,15 @@ def _sum_col_kernel(
     acc = tl.zeros((BLOCK_I,), dtype=ACC)
     for d in range(0, dim_size):
         x = tl.load(base + d * stride_dim, mask=mask_i, other=0.0)
+        if SQUARE:
+            x = (x.to(ACC) * x.to(ACC)).to(x_ptr.dtype.element_ty)
         acc += x.to(ACC)
     tl.store(out_ptr + o.to(tl.int64) * inner_size + offs_i,
              acc.to(out_ptr.dtype.element_ty), mask=mask_i)
 
 
 @triton.autotune(
-    _grouped_configs(), key=["G", "ACC"], do_bench=_autotune_do_bench,
+    _grouped_configs(), key=["G", "ACC", "SQUARE"], do_bench=_autotune_do_bench,
     cache_results=True,
 )
 @triton.jit
@@ -83,6 +91,7 @@ def _sum_row_grouped_kernel(
     DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Grouped persistent row sum; int32 meta: rows, dim_size."""
     tile_idx = tl.program_id(0)
@@ -105,6 +114,8 @@ def _sum_row_grouped_kernel(
                 offs = off + tl.arange(0, BLOCK)
                 m = offs < dim_size
                 x = tl.load(base + offs, mask=m, other=0.0)
+                if SQUARE:
+                    x = (x.to(ACC) * x.to(ACC)).to(DTYPE)
                 acc += x.to(ACC)
             r = tl.sum(acc, axis=0)
             tl.store(out_ptr + row, r.to(out_ptr.dtype.element_ty))
@@ -114,7 +125,7 @@ def _sum_row_grouped_kernel(
 
 
 @triton.autotune(
-    _grouped_configs(), key=["G", "ACC"], do_bench=_autotune_do_bench,
+    _grouped_configs(), key=["G", "ACC", "SQUARE"], do_bench=_autotune_do_bench,
     cache_results=True,
 )
 @triton.jit
@@ -125,6 +136,7 @@ def _sum_col_grouped_kernel(
     DTYPE: tl.constexpr,
     BLOCK_I: tl.constexpr,
     ACC: tl.constexpr,
+    SQUARE: tl.constexpr,
 ):
     """Grouped persistent col sum; int32 meta: rows, dim_size, inner_size."""
     tile_idx = tl.program_id(0)
@@ -152,6 +164,8 @@ def _sum_col_grouped_kernel(
             acc = tl.zeros((BLOCK_I,), dtype=ACC)
             for d in range(0, dim_size):
                 x = tl.load(base + d * inner_size, mask=mask_i, other=0.0)
+                if SQUARE:
+                    x = (x.to(ACC) * x.to(ACC)).to(DTYPE)
                 acc += x.to(ACC)
             tl.store(out_ptr + o * inner_size + offs_i,
                      acc.to(out_ptr.dtype.element_ty), mask=mask_i)
@@ -162,7 +176,7 @@ def _sum_col_grouped_kernel(
 
 
 def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
-            out_shape) -> torch.Tensor:
+            out_shape, square: bool = False) -> torch.Tensor:
     """Single-tensor launch. Output is written flat as (outer, inner)."""
     out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
     outer = out.numel() // inner_size if inner_size else 0
@@ -170,14 +184,14 @@ def _launch(x: torch.Tensor, d: int, dim_size: int, inner_size: int,
 
     if inner_size == 1:
         _sum_row_kernel[(outer,)](
-            x, out, dim_size, dim_size, ACC=acc,
+            x, out, dim_size, dim_size, ACC=acc, SQUARE=square,
         )
     else:
         _sum_col_kernel[
             lambda META: (META["outer"] * triton.cdiv(META["inner_size"], META["BLOCK_I"]),)
         ](
             x, out, dim_size, inner_size, outer,
-            dim_size * inner_size, inner_size, ACC=acc,
+            dim_size * inner_size, inner_size, ACC=acc, SQUARE=square,
         )
     return out
 
@@ -187,6 +201,7 @@ def _grouped_sum(
     members: list[int],
     dim: int,
     keepdim: bool,
+    square: bool = False,
 ) -> dict[int, torch.Tensor]:
     """Grouped persistent sum over differing shapes; at most two launches (row + col)."""
     device = tensors[members[0]].device
@@ -217,7 +232,7 @@ def _grouped_sum(
         _sum_row_grouped_kernel[(num_sms(device),)](
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype,
-            BLOCK=BLOCK, ACC=acc,
+            BLOCK=BLOCK, ACC=acc, SQUARE=square,
         )
 
     if col_members:
@@ -229,7 +244,7 @@ def _grouped_sum(
         _sum_col_grouped_kernel[(num_sms(device),)](
             x_table, out_table, meta, len(idx),
             NUM_SM=num_sms(device), DTYPE=tl_dtype,
-            BLOCK_I=BLOCK_I, ACC=acc,
+            BLOCK_I=BLOCK_I, ACC=acc, SQUARE=square,
         )
 
     return {i: (outs[i] if keepdim else outs[i].squeeze(r[1]))
@@ -241,17 +256,18 @@ def triton_vector_sum(
     x: torch.Tensor,
     dim: int = -1,
     keepdim: bool = False,
+    square: bool = False,
 ) -> torch.Tensor:
-    """torch.sum(dim, keepdim) with fused Triton reduction; torch fallback for CPU / non-contig / tuple dim / empty / 0-dim."""
+    """torch.sum(dim, keepdim) with fused Triton reduction; torch fallback for CPU / non-contig / tuple dim / empty / 0-dim. square=True sums x*x without materializing the product."""
     if isinstance(dim, (tuple, list)) or not _triton_ok(x) or x.dim() == 0:
-        return torch.sum(x, dim=dim, keepdim=keepdim)
+        return torch.sum(x * x if square else x, dim=dim, keepdim=keepdim)
 
     d, dim_size, inner_size = _resolve_dim(x, dim)
     if dim_size == 0 or inner_size == 0:
-        return torch.sum(x, dim=dim, keepdim=keepdim)
+        return torch.sum(x * x if square else x, dim=dim, keepdim=keepdim)
 
     out_shape = _dim_out_shape(x, d)
-    out = _launch(x, d, dim_size, inner_size, out_shape)
+    out = _launch(x, d, dim_size, inner_size, out_shape, square=square)
     return out if keepdim else out.squeeze(d)
 
 
@@ -259,36 +275,37 @@ def triton_foreach_sum(
     tensors: list[torch.Tensor],
     dim: int = -1,
     keepdim: bool = False,
+    square: bool = False,
 ) -> list[torch.Tensor]:
-    """List torch.sum: grouped persistent launches per (dtype, device) bucket, row/col classes; torch fallback per tensor."""
+    """List torch.sum: grouped persistent launches per (dtype, device) bucket, row/col classes; torch fallback per tensor. square=True sums x*x without materializing the product."""
     if not tensors:
         return []
     if len(tensors) == 1:
         # single tensor: original fn (routes to torch.sum itself)
-        return [triton_vector_sum(tensors[0], dim=dim, keepdim=keepdim)]
+        return [triton_vector_sum(tensors[0], dim=dim, keepdim=keepdim, square=square)]
 
     if isinstance(dim, (tuple, list)):
-        return [torch.sum(t, dim=dim, keepdim=keepdim) for t in tensors]
+        return [torch.sum(t * t if square else t, dim=dim, keepdim=keepdim) for t in tensors]
 
     results: list[torch.Tensor] = [None] * len(tensors)
 
     buckets: dict = {}
     for i, t in enumerate(tensors):
         if not _triton_ok(t) or t.dim() == 0:
-            results[i] = torch.sum(t, dim=dim, keepdim=keepdim)
+            results[i] = torch.sum(t * t if square else t, dim=dim, keepdim=keepdim)
             continue
         # raises IndexError like torch.sum for out-of-range dims
         _, dim_size, inner_size = _resolve_dim(t, dim)
         if dim_size == 0 or inner_size == 0:
-            results[i] = torch.sum(t, dim=dim, keepdim=keepdim)
+            results[i] = torch.sum(t * t if square else t, dim=dim, keepdim=keepdim)
             continue
         buckets.setdefault((t.dtype, t.device), []).append(i)
 
     for members in buckets.values():
         if len(members) == 1:
             i = members[0]
-            results[i] = triton_vector_sum(tensors[i], dim=dim, keepdim=keepdim)
+            results[i] = triton_vector_sum(tensors[i], dim=dim, keepdim=keepdim, square=square)
             continue
-        for i, r in _grouped_sum(tensors, members, dim, keepdim).items():
+        for i, r in _grouped_sum(tensors, members, dim, keepdim, square=square).items():
             results[i] = r
     return results
