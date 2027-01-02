@@ -3,7 +3,6 @@ from torch import Tensor
 
 import math
 
-from ...util import param_update
 from ...util.foreach.fh_cast_util import _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
@@ -14,6 +13,7 @@ from ...util.foreach.fh_signed_util import (
     _scale_sso_noise,
     apply_stochastic_sign_ as _foreach_apply_stochastic_sign_,
     reserve_sso_draw,
+    reserve_sr_draw,
 )
 
 
@@ -115,24 +115,14 @@ def foreach_step(self, group: dict) -> None:
                 anchor_groups[key] = []
             anchor_groups[key].append(anchors[i])
 
-    # Pre-draw stochastic-rounding and SSO noise BEFORE the batched step,
-    # consuming the seeded generator in the reference's per-param order: for
-    # each param, the SSO noise first (drawn inside _step_parameter via
-    # apply_stochastic_sign_ with noise=None; vectors short-circuit to the
-    # plain sign and never draw), then the SR int tensor (drawn last inside
-    # apply_parameter_update). foreach batches per device/dtype group, so
-    # drawing lazily would consume the generator in a different order.
+    # Pre-draw stochastic-rounding and SSO noise
     sso = group.get('stochastic_sign', False)
-    sr_noise = None
+    sr_specs = None
     sso_upd = None
     if self.stochastic_rounding or sso:
-        sr_noise = []
+        sr_specs = []
         sso_upd = []
         # SSO draws reserved (philox seed/counter only, no noise buffer)
-        # before the SR draw, preserving the per-param generator order;
-        # the fused stochastic-sign kernel draws in-kernel at apply time
-        # (like bf16 SR). Non-philox-eligible params draw raw U[0, 1)
-        # here and take the batched *2 - 1 transform below.
         sso_upd_raw = [] if sso else None
         for p in params:
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
@@ -147,8 +137,8 @@ def foreach_step(self, group: dict) -> None:
                 sso_upd.append(None)
                 if sso:
                     sso_upd_raw.append(None)
-            sr_noise.append(
-                param_update._get_random_int_for_sr(p)
+            sr_specs.append(
+                reserve_sr_draw(p)
                 if (self.stochastic_rounding and p.dtype == torch.bfloat16)
                 else None
             )
@@ -157,7 +147,7 @@ def foreach_step(self, group: dict) -> None:
         _scale_sso_noise(sso_upd_raw)
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
-                  group['lr'], sr_noise, sso_upd)
+                  group['lr'], sr_specs, sso_upd)
 
     for p in params:
         self.state[p]['step'] += 1
@@ -172,7 +162,7 @@ def _foreach_step(
     momentum_buffers,
     anchor_groups,
     lr,
-    sr_noise=None,
+    sr_specs=None,
     sso_upd=None,
 ) -> None:
     beta1, beta2 = group['betas']
@@ -182,7 +172,7 @@ def _foreach_step(
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_noise, sso_upd)
+    grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_specs, sso_upd)
 
     for (g_params, g_grads, g_mbufs, g_sr, g_nupd) in grouped.values():
         if len(g_params) == 0:
@@ -216,7 +206,7 @@ def _foreach_step(
             foreach_apply_parameter_update(
                 self, mat_params, group, mat_updates, lr,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=mat_sr,
+                sr_specs=mat_sr,
             )
 
         if vec_params:
@@ -229,7 +219,7 @@ def _foreach_step(
             foreach_apply_parameter_update(
                 self, vec_params, group, vec_updates, lr,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=vec_sr,
+                sr_specs=vec_sr,
             )
 
 

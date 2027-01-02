@@ -14,10 +14,10 @@ from .foreach_adam import _adam_core
 
 
 @torch.no_grad()
-def foreach_step(self, group: dict, params: list, noise_list: list,
+def foreach_step(self, group: dict, params: list, sr_specs: list,
                  anchors: list) -> None:
     """Batched aux-AdamW step for the non-muon subset (state already initialized
-    and SR noise pre-drawn by foreach_muon.foreach_step, in group order)."""
+    and SR draws reserved by foreach_muon.foreach_step, in group order)."""
     beta1, beta2 = group['adam_betas']
     grads = [p.grad for p in params]
     if group.get('adam_state_precision', 'auto') == 'fp32':
@@ -39,7 +39,7 @@ def foreach_step(self, group: dict, params: list, noise_list: list,
             exp_avgs.append(state['exp_avg'])
         exp_avg_sqs.append(state['exp_avg_sq'])
         state['step'] += 1
-        state_steps.append(torch.tensor(state['step']))
+        state_steps.append(state['step'])
         key = (p.device, p.dtype)
         if group.get('centered_wd', 0.0) != 0.0:
             anchor_groups.setdefault(key, []).append(anchors[i])
@@ -65,4 +65,4 @@ def foreach_step(self, group: dict, params: list, noise_list: list,
                 and not group.get('adam_use_bias_correction', True) else None),
     )
     _adam_core(self, group, params, grads, exp_avgs, exp_avg_sqs, state_steps,
-               anchor_groups, eps_groups, group['lr'], cfg, noise_list)
+               anchor_groups, eps_groups, group['lr'], cfg, sr_specs)

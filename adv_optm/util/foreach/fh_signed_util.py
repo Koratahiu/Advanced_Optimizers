@@ -8,7 +8,7 @@ from .triton import (
     triton_foreach_sso_noise_,
     triton_foreach_stochastic_sign_,
 )
-from .triton.fh_philox import philox_draw_advance
+from .triton.fh_philox import extract_philox_draws, philox_draw_advance
 
 
 def _get_random_noise_for_sso_raw(source: torch.Tensor) -> torch.Tensor:
@@ -42,6 +42,43 @@ def reserve_sso_draw(p: torch.Tensor):
     ctr = int(offset_t.item()) // 4
     gen.set_offset(4 * (ctr + philox_draw_advance(p.numel(), p.device)))
     return (int(seed_t.item()), ctr)
+
+
+def reserve_sr_draw(p: torch.Tensor):
+    """Reserve one bf16 stochastic-rounding int draw (``torch.randint``
+    philox consumption) for ``p`` WITHOUT materializing the noise tensor:
+    the fused SR kernel draws it in registers from the returned
+    ``(seed, counter)``. Identical philox advance to ``reserve_sso_draw``
+    (a ``numel``-sized draw), so it slots into the same per-param
+    generator-order contract; ``None`` when ``p`` is not philox-eligible.
+    """
+    return reserve_sso_draw(p)
+
+
+_PHILIX_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def reserve_draws(ts: list[torch.Tensor]) -> list:
+    """Reserve one philox draw per eligible ``ts[i]`` in LIST ORDER with a
+    single generator read per device (vs one ``philox_state().item()`` sync
+    per param in ``reserve_sso_draw``). Returns ``(seed, counter)`` per
+    entry, ``None`` for non-philox-eligible entries (caller falls back to a
+    raw draw). Only safe when nothing else consumes the generator between
+    the calls -- callers must have finished any state-init draws first.
+    """
+    idx = [i for i, t in enumerate(ts)
+           if t.is_cuda and t.dtype in _PHILIX_DTYPES]
+    out: list = [None] * len(ts)
+    if not idx:
+        return out
+    seeds, counters = extract_philox_draws(
+        [ts[i].numel() for i in idx],
+        [ts[i].device for i in idx],
+        param_update.get_generator,
+    )
+    for k, i in enumerate(idx):
+        out[i] = (seeds[k], counters[k])
+    return out
 
 
 def record_sso_draw(p: torch.Tensor):

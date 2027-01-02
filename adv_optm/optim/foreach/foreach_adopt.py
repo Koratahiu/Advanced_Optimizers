@@ -51,7 +51,7 @@ def foreach_step(self, group: dict) -> None:
         # clip_lambda takes the plain int step (before tensorification below),
         # so its return is a plain float (Callable[[int], float]).
         clip_vals.append(self.clip_lambda(state['step']) if self.clip_lambda is not None else None)
-        state_steps.append(torch.tensor(state['step']))
+        state_steps.append(state['step'])
 
         # Collect anchor for centered_wd (full mode only in foreach). Keep the
         # list aligned with params: None for params without an anchor (e.g.

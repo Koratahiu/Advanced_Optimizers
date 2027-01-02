@@ -47,7 +47,7 @@ def foreach_step(self, group: dict) -> None:
             exp_avgs.append(state['exp_avg'])
         exp_avg_sqs.append(state['exp_avg_sq'])
         state['step'] += 1
-        state_steps.append(torch.tensor(state['step']))
+        state_steps.append(state['step'])
 
         # Collect anchor for centered_wd (full mode only in foreach). Keep the
         # list aligned with params: None for params without an anchor (e.g.
@@ -97,7 +97,7 @@ def foreach_step(self, group: dict) -> None:
 
 
 @torch.no_grad()
-def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr, cfg, noise_list=None) -> None:
+def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_steps, anchor_groups, eps_groups, lr, cfg, sr_specs=None) -> None:
     beta1, beta2 = cfg['beta1'], cfg['beta2']
     use_atan2, nesterov = cfg['use_atan2'], cfg['nesterov']
     nesterov_coef = cfg['nesterov_coef']
@@ -110,7 +110,7 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
     normed_mt = cfg['normed_mt']
 
     grouped = group_by_device_dtype(params, grads, exp_avgs or None, exp_avg_sqs,
-                                    state_steps, noise_list, cfg.get('beta2s'))
+                                    state_steps, sr_specs, cfg.get('beta2s'))
 
     for (g_params, g_grads, g_exp_avgs, g_exp_avg_sqs, g_steps, g_noise,
          g_beta2s) in grouped.values():
@@ -273,5 +273,5 @@ def _adam_core(self, group: dict, params, grads, exp_avgs, exp_avg_sqs, state_st
             self, g_params, group, updates, lr, wd=cfg['wd'],
             wd_scaler=wd_scalers,
             anchors=group_anchors if cwd != 0.0 else None,
-            random_int_tensors=g_noise if noise_list is not None else None,
+            sr_specs=g_noise if sr_specs is not None else None,
         )

@@ -3,7 +3,6 @@ from torch import Tensor
 
 import math
 
-from ...util import param_update
 from ...util.foreach.fh_cast_util import _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
@@ -17,6 +16,7 @@ from ...util.foreach.fh_signed_util import (
     fill_sso_draws,
     record_sso_draw,
     reserve_sso_draw,
+    reserve_sr_draw,
 )
 from ...util.foreach.triton import triton_foreach_atan2_
 
@@ -76,9 +76,9 @@ def foreach_step(self, group: dict) -> None:
     sso = group.get('stochastic_sign', False)
     geo_wd = group.get('geometric_wd', False) and group['weight_decay'] > 0
     cwd = group.get('centered_wd', 0.0)
-    sr_noise = sso_upd = sso_wd = sso_cwd = None
+    sr_specs = sso_upd = sso_wd = sso_cwd = None
     if self.stochastic_rounding or sso:
-        sr_noise = []
+        sr_specs = []
         if sso:
             sso_upd, sso_wd, sso_cwd = [], [], []
         # SSO draws reserved in the same per-param order as the SR draws
@@ -117,8 +117,8 @@ def foreach_step(self, group: dict) -> None:
                 sso_upd.append(None); sso_upd_raw.append(None)
                 sso_wd.append(None); sso_wd_specs.append(None); sso_wd_raw.append(None)
                 sso_cwd.append(None); sso_cwd_specs.append(None); sso_cwd_raw.append(None)
-            sr_noise.append(
-                param_update._get_random_int_for_sr(p)
+            sr_specs.append(
+                reserve_sr_draw(p)
                 if (self.stochastic_rounding and p.dtype == torch.bfloat16)
                 else None
             )
@@ -131,7 +131,7 @@ def foreach_step(self, group: dict) -> None:
         _scale_sso_noise(sso_cwd_raw)
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
-                  group['lr'], sr_noise, sso_upd, sso_wd, sso_cwd)
+                  group['lr'], sr_specs, sso_upd, sso_wd, sso_cwd)
 
     for p in params:
         self.state[p]['step'] += 1
@@ -146,7 +146,7 @@ def _foreach_step(
     momentum_buffers,
     anchor_groups,
     lr,
-    sr_noise=None,
+    sr_specs=None,
     sso_upd=None,
     sso_wd=None,
     sso_cwd=None,
@@ -163,16 +163,16 @@ def _foreach_step(
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_noise, sso_upd, sso_wd, sso_cwd)
+    grouped = group_by_device_dtype(params, grads, momentum_buffers or None, sr_specs, sso_upd, sso_wd, sso_cwd)
 
-    for (g_params, g_grads, g_momentum_buffers, g_sr_noise, g_nupd, g_nwd, g_ncwd) in grouped.values():
+    for (g_params, g_grads, g_momentum_buffers, g_sr_specs, g_nupd, g_nwd, g_ncwd) in grouped.values():
         if len(g_params) == 0:
             continue
 
         # Separate vector and matrix params
         vec_params, vec_grads, vec_mbufs, vec_sr = [], [], [], []
         mat_params, mat_grads, mat_mbufs, mat_sr, mat_nupd, mat_nwd, mat_ncwd = [], [], [], [], [], [], []
-        for p, g, mbuf, sn, nu, nw, nc in zip(g_params, g_grads, g_momentum_buffers, g_sr_noise, g_nupd, g_nwd, g_ncwd):
+        for p, g, mbuf, sn, nu, nw, nc in zip(g_params, g_grads, g_momentum_buffers, g_sr_specs, g_nupd, g_nwd, g_ncwd):
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if is_vector:
                 vec_params.append(p)
@@ -202,7 +202,7 @@ def _foreach_step(
                 wd_target=mat_wd_targets,
                 cwd_target=mat_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=mat_sr,
+                sr_specs=mat_sr,
             )
 
         if vec_params:
@@ -219,7 +219,7 @@ def _foreach_step(
                 wd_target=vec_wd_targets,
                 cwd_target=vec_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=vec_sr,
+                sr_specs=vec_sr,
             )
 
 

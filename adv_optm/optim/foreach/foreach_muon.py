@@ -10,8 +10,8 @@ import math
 
 import torch
 
-from ...util import param_update
 from ...util.scaled_optm import scale_eps
+from ...util.foreach.fh_signed_util import reserve_sr_draw
 from ...util.state_util import get_state
 from ...util.foreach.fh_cast_util import _foreach_cast_to, _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_orthograd import _foreach_orthogonalize_gradient
@@ -37,19 +37,21 @@ def foreach_step(self, group: dict) -> None:
     sr = getattr(self, 'stochastic_rounding', False)
     anchors: list = [None] * len(params)
     anchor_refs: list = [None] * len(params)
-    random_int_tensors: list = [None] * len(params)
+    sr_specs: list = [None] * len(params)
 
     # Per-param prep in ORIGINAL param order: init state, collect the
-    # centered-wd anchor, pre-draw the SR noise. The reference interleaves
+    # centered-wd anchor, reserve the SR draw. The reference interleaves
     # these draws per param (init_state may draw spectral power-iteration
     # vectors; SR noise is drawn inside apply_parameter_update), so the
     # foreach path must consume the seeded generator in the same order.
+    # The SR reservation is host-side only (philox seed/counter); the fused
+    # kernel generates the noise in registers.
     for i, p in enumerate(params):
         self._init_state(p, group)
         if cwd != 0.0 and 'anchor_data' in self.state[p]:
             anchor_refs[i] = self.state[p]['anchor_data']
         if sr and p.dtype == torch.bfloat16:
-            random_int_tensors[i] = param_update._get_random_int_for_sr(p)
+            sr_specs[i] = reserve_sr_draw(p)
 
     # Batched anchor dtype cast: one foreach copy per device bucket
     if cwd != 0.0:
@@ -79,25 +81,25 @@ def foreach_step(self, group: dict) -> None:
             [params[i].grad for i in adam_idx])
     if adam_idx:
         _foreach_step_adam(self, group, [params[i] for i in adam_idx],
-                           [random_int_tensors[i] for i in adam_idx],
+                           [sr_specs[i] for i in adam_idx],
                            [anchors[i] for i in adam_idx])
 
     if muon_idx:
         _foreach_step_muon(self, group,
                            [params[i] for i in muon_idx],
-                           [random_int_tensors[i] for i in muon_idx],
+                           [sr_specs[i] for i in muon_idx],
                            [anchors[i] for i in muon_idx])
 
 
 @torch.no_grad()
-def _foreach_step_adam(self, group: dict, params: list, noise_list: list,
+def _foreach_step_adam(self, group: dict, params: list, sr_specs: list,
                        anchors: list) -> None:
     """Aux-AdamW subset: shared foreach Adam core (adam_* keys, no normed_momentum)."""
-    _foreach_step_aux_adam(self, group, params, noise_list, anchors)
+    _foreach_step_aux_adam(self, group, params, sr_specs, anchors)
 
 
 @torch.no_grad()
-def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
+def _foreach_step_muon(self, group: dict, params: list, sr_specs: list,
                        anchors: list) -> None:
     """Fully fused foreach muon step for the muon subset of a group."""
     states = [self.state[p] for p in params]
@@ -209,7 +211,7 @@ def _foreach_step_muon(self, group: dict, params: list, noise_list: list,
     ns_outs = [u.reshape(p.shape) for u, p in zip(ns_outs, params)]
 
     foreach_apply_parameter_update(self, params, group, ns_outs, lr,
-                                   random_int_tensors=noise_list,
+                                   sr_specs=sr_specs,
                                    anchors=anchors if group.get('centered_wd', 0.0) != 0.0 else None)
 
 

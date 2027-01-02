@@ -7,6 +7,7 @@ from .fh_cast_util import _foreach_cast_to
 from .triton import (
     triton_foreach_atan2_,
     triton_foreach_bmm,
+    triton_foreach_index_gather_,
     triton_foreach_mean,
     triton_foreach_norm,
     triton_foreach_prodsum,
@@ -21,6 +22,10 @@ from .triton import (
 # Small groups use the fused single-tensor OFT Sinkhorn kernel (2 launches per
 # tensor) instead of the foreach path (~5*iters + ~10 launches per group).
 _FUSED_OFT_SINKHORN_MAX = 8
+
+
+# OFT block dtypes the fused gather kernel supports (mirrors fh_index_put).
+_GATHER_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
 
 def _foreach_norm_by_dims(
@@ -358,9 +363,10 @@ def _build_oft_blocks(
 
 def _gather_oft_blocks(updates: list[Tensor], Gs: list[Tensor], block_size: int) -> None:
     """Gathers the upper-triangular entries of the skew-symmetric blocks back
-    into the packed updates (in-place). The advanced indexing still runs
-    per tensor (batch sizes vary within a group), but the copy back is one
-    batched _foreach_copy_ instead of one copy_ per tensor."""
+    into the packed updates (in-place)."""
+    if all(u.is_cuda and u.is_contiguous() and u.dtype in _GATHER_DTYPES for u in updates):
+        triton_foreach_index_gather_(Gs, updates, block_size)
+        return
     gathered = []
     for u, G in zip(updates, Gs):
         rows, cols, batch_idx = scaled_optm.get_cached_structural_tensors(block_size, u.shape[0], u.device)

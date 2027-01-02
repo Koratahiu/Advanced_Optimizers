@@ -2,7 +2,6 @@ import torch
 
 import math
 
-from ...util import param_update
 from ...util.foreach.fh_cast_util import _foreach_cast_to, _foreach_upcast_grads_for_precision
 from ...util.foreach.fh_group import group_by_device_dtype
 from ...util.foreach.fh_scaled_optm import foreach_scale_update, _foreach_collect_spectral_vars, foreach_max_abs_normalization
@@ -15,7 +14,7 @@ from ...util.foreach.fh_sinkhorn import (
     foreach_apply_spectral_oft_sinkhorn,
     foreach_get_sinkhorn_wd_scaler,
 )
-from ...util.foreach.fh_signed_util import foreach_get_signsgd_wd_target
+from ...util.foreach.fh_signed_util import foreach_get_signsgd_wd_target, reserve_draws
 from ...util.foreach.triton import triton_foreach_atan2_, triton_foreach_mean
 
 
@@ -50,13 +49,14 @@ def foreach_step(self, group: dict) -> None:
         if cwd != 0.0:
             anchors.append(state['anchor_data'] if 'anchor_data' in state else None)
 
-    # Pre-draw SR noise per-param
-    sr_noise = None
+    # Reserve SR draws per-param (host-side philox reservation only -- the
+    # fused SR kernel generates the noise in registers from the spec), in the
+    # reference's per-param order.
+    sr_specs = None
     if self.stochastic_rounding:
-        sr_noise = [
-            param_update._get_random_int_for_sr(p) if p.dtype == torch.bfloat16 else None
-            for p in params
-        ]
+        sr_params = [p for p in params if p.dtype == torch.bfloat16]
+        reserved = dict(zip(map(id, sr_params), reserve_draws(sr_params)))
+        sr_specs = [reserved.get(id(p)) for p in params]
 
     # Group anchors by (device, dtype, is_vector) to match the matrix/vector
     # parameter grouping used by the step functions.
@@ -70,7 +70,7 @@ def foreach_step(self, group: dict) -> None:
             anchor_groups[key].append(anchors[i])
 
     _foreach_step(self, group, params, grads, momentum_buffers, anchor_groups,
-                  group['lr'], sr_noise)
+                  group['lr'], sr_specs)
 
     for p in params:
         self.state[p]['step'] += 1
@@ -85,7 +85,7 @@ def _foreach_step(
     momentum_buffers,
     anchor_groups,
     lr,
-    sr_noise=None,
+    sr_specs=None,
 ) -> None:
     momentum = group['momentum']
     normed_mt = group.get('normed_momentum', False)
@@ -101,16 +101,16 @@ def _foreach_step(
     ortho_mode = group.get('orthogonal_gradient', 'disabled')
     grads = _foreach_orthogonalize_gradient(params, grads, ortho_mode)
 
-    grouped = group_by_device_dtype(params, grads, momentum_buffers, sr_noise)
+    grouped = group_by_device_dtype(params, grads, momentum_buffers, sr_specs)
 
-    for (g_params, g_grads, g_momentum_buffers, g_sr_noise) in grouped.values():
+    for (g_params, g_grads, g_momentum_buffers, g_sr) in grouped.values():
         if len(g_params) == 0:
             continue
 
         # Separate vector and matrix params
         vec_params, vec_grads, vec_mbufs, vec_sr = [], [], [], []
         mat_params, mat_grads, mat_mbufs, mat_sr = [], [], [], []
-        for p, g, mbuf, sn in zip(g_params, g_grads, g_momentum_buffers, g_sr_noise):
+        for p, g, mbuf, sn in zip(g_params, g_grads, g_momentum_buffers, g_sr):
             is_vector = p.ndim < 2 or getattr(p, '_is_dora_scale', False) or getattr(p, 'is_vector', False)
             if is_vector:
                 vec_params.append(p)
@@ -136,7 +136,7 @@ def _foreach_step(
                 self, mat_params, group, mat_updates, lr,
                 wd_scaler=mat_wd_scalers,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=mat_sr,
+                sr_specs=mat_sr,
             )
 
         if vec_params:
@@ -152,7 +152,7 @@ def _foreach_step(
                 wd_target=vec_wd_targets,
                 cwd_target=vec_cwd_targets,
                 anchors=group_anchors if cwd != 0.0 else None,
-                random_int_tensors=vec_sr,
+                sr_specs=vec_sr,
             )
 
 

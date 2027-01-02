@@ -292,8 +292,9 @@ def foreach_apply_parameter_update(
     cwd_target: Tensor | None = None,
     anchors: list[torch.Tensor] | tuple[Tensor, ...] | None = None,
     random_int_tensors: list[Tensor | None] | None = None,
+    sr_specs: list[tuple | None] | None = None,
 ) -> None:
-    """Apply decoupled/cautious/centered wd + final update in-place (torch._foreach ops). bf16 SR: fused Triton kernel when eligible, else upcast to fp32, decay/update there, stochastic-round back in one batched foreach pass (pre-drawn noise when random_int_tensors given)."""
+    """Apply decoupled/cautious/centered wd + final update in-place (torch._foreach ops). bf16 SR: fused Triton kernel when eligible, else upcast to fp32, decay/update there, stochastic-round back in one batched foreach pass. SR noise comes from ``sr_specs`` (reserved ``(seed, counter)`` draws, generated in registers by the kernel), else from pre-drawn ``random_int_tensors``, else extracted from the generator here."""
     wd = group["weight_decay"] if wd is None else wd
     cwd = group.get("centered_wd", 0.0)
     scaled_wd_group = group.get("scaled_wd", False)
@@ -352,15 +353,7 @@ def foreach_apply_parameter_update(
 
     # bf16 stochastic rounding: the fused Triton SR kernel folds all decay
     # kinds (standard, cautious, centered, wd_scaler) + update + SR
-    # rounding into one grouped launch with no fp32 upcast temps. The
-    # split-foreach path (fp32 upcasts + _apply_weight_decay +
-    # _foreach_stochastic_round_) is the fallback when the kernel's
-    # contiguity/dtype requirements are not met. Noise is consumed in
-    # sr_idx order to match copy_stochastic_'s per-param generator
-    # consumption: pre-drawn int32 tensors when random_int_tensors is
-    # given, else the kernel draws from the generator's philox state
-    # (seed + per-param counters extracted here) and no noise tensors
-    # (2x bf16 param bytes) are materialized.
+    # rounding into one grouped launch with no fp32 upcast temps.
     stochastic_rounding = getattr(self, 'stochastic_rounding', False)
     sr_idx = (
         [i for i, p in enumerate(params) if p.dtype == torch.bfloat16]
@@ -368,7 +361,19 @@ def foreach_apply_parameter_update(
     )
     if sr_idx and _sr_fused_eligible(params, update, sr_idx, scaled_wd,
                                      scaled_cwd, wd_target, cwd_target, anchors):
-        if random_int_tensors is not None:
+        if sr_specs is not None and all(sr_specs[i] is not None for i in sr_idx):
+            triton_foreach_sr_apply_(
+                [params[i] for i in sr_idx], [update[i] for i in sr_idx],
+                wd=_to_list(scaled_wd, len(sr_idx)),
+                decay_targets=_to_list(wd_target, len(sr_idx)),
+                cwd=_to_list(scaled_cwd, len(sr_idx)),
+                cwd_targets=_to_list(cwd_target, len(sr_idx)),
+                anchors=_to_list(anchors, len(sr_idx)),
+                cautious=group.get('cautious_wd', False),
+                seed=[sr_specs[i][0] for i in sr_idx],
+                counters=[sr_specs[i][1] for i in sr_idx],
+            )
+        elif random_int_tensors is not None:
             noise = [
                 random_int_tensors[i] if random_int_tensors[i] is not None
                 else param_update._get_random_int_for_sr(params[i])
